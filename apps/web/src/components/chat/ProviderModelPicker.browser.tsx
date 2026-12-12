@@ -482,23 +482,44 @@ describe("ProviderModelPicker", () => {
     try {
       await waitForProductionStyles();
       await openModelPicker();
-      const tabs = page.getByRole("tablist", { name: "Model tabs" }).element();
-      const last = tabs.lastElementChild!;
-      const viewport = tabs.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
-      const rightEdge = () => viewport.getBoundingClientRect().right + 0.5;
+      const tabs = page.getByRole("tablist", { name: "Model tabs" });
+      const last = tabs.element().lastElementChild!;
+      // Search unmounts the strip, so measure the current viewport each time.
+      const viewport = () =>
+        tabs.element().closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+      const rightEdge = () => viewport().getBoundingClientRect().right + 0.5;
       const search = page.getByRole("button", { name: "Search models" });
-      const searchLeft = () => search.element().getBoundingClientRect().left;
       const track = await vi.waitFor(() => {
-        const bar = viewport.parentElement!.querySelector<HTMLElement>(
+        const bar = viewport().parentElement!.querySelector<HTMLElement>(
           '[data-slot="scroll-area-scrollbar"][data-orientation="horizontal"]',
         );
         expect(bar).toBeVisible();
         return bar!;
       });
       const thumb = track.querySelector<HTMLElement>('[data-slot="scroll-area-thumb"]')!;
-      expect(last.getBoundingClientRect().left).toBeGreaterThan(rightEdge());
+      expect(viewport().tabIndex).toBe(-1);
+
+      // Only plain wheel input should move the strip. Preserve native gestures.
+      const wheel = (modifiers: WheelEventInit = {}) => {
+        const event = new WheelEvent("wheel", {
+          ...modifiers,
+          deltaY: 40,
+          bubbles: true,
+          cancelable: true,
+        });
+        tabs.element().dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+      expect(wheel({ ctrlKey: true })).toBe(false);
+      expect(wheel({ metaKey: true })).toBe(false);
+      expect(wheel({ shiftKey: true })).toBe(false);
+      expect(wheel({ altKey: true })).toBe(false);
+      expect(viewport().scrollLeft).toBe(0);
+      expect(wheel()).toBe(true);
+      expect(viewport().scrollLeft).toBeGreaterThan(0);
 
       // Check visibility before clicking: Playwright would scroll the tab into view itself.
+      expect(last.getBoundingClientRect().left).toBeGreaterThan(rightEdge());
       await userEvent.dragAndDrop(page.elementLocator(thumb), page.elementLocator(track), {
         targetPosition: { x: track.clientWidth - 1, y: track.clientHeight / 2 },
       });
@@ -506,18 +527,22 @@ describe("ProviderModelPicker", () => {
         expect(last.getBoundingClientRect().right).toBeLessThanOrEqual(rightEdge());
       });
       expect(last.getAttribute("aria-selected")).toBe("false");
-      expect(searchLeft()).toBeGreaterThanOrEqual(viewport.getBoundingClientRect().right);
+      expect(document.activeElement).toBe(page.getByPlaceholder("Search models...").element());
+      expect(search.element().getBoundingClientRect().left).toBeGreaterThanOrEqual(
+        viewport().getBoundingClientRect().right,
+      );
       await userEvent.click(last);
       await vi.waitFor(() => expect(last.getAttribute("aria-selected")).toBe("true"));
 
-      await search.click();
+      await userEvent.keyboard("gpt");
+      await expect.element(page.getByRole("button", { name: "Clear search" })).toBeVisible();
       await userEvent.keyboard("{Escape}");
       await vi.waitFor(() => {
         const selected = document.querySelector<HTMLElement>(
           '[data-model-picker-tab][aria-selected="true"]',
         )!;
         expect(selected.dataset.modelPickerTab).toBe(last.getAttribute("data-model-picker-tab"));
-        expect(selected.getBoundingClientRect().right).toBeLessThan(searchLeft());
+        expect(selected.getBoundingClientRect().right).toBeLessThanOrEqual(rightEdge());
       });
     } finally {
       await mounted.cleanup();

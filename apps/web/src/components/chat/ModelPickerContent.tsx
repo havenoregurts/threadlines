@@ -1089,7 +1089,9 @@ function ProviderTabStrip({ children }: { children: ReactNode }) {
     <ScrollArea
       scrollFade="x-end"
       observeContentResize
-      horizontalWheelScroll
+      horizontalWheelScroll="unmodified"
+      // The provider buttons are already in the tab order.
+      viewportTabIndex={-1}
       contentClassName="h-full"
       className={cn("min-w-0 flex-1 self-stretch", MINI_HORIZONTAL_SCROLLBAR_CLASS)}
     >
