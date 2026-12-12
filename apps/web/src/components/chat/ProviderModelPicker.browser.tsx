@@ -16,6 +16,7 @@ import { useState, type ReactNode } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { render } from "vitest-browser-react";
+import "../../index.css";
 
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { ModelPickerSettings } from "./ModelPickerSettings";
@@ -341,6 +342,14 @@ function getVisibleModelNames() {
     .filter((text) => text.length > 0);
 }
 
+async function waitForProductionStyles() {
+  await vi.waitFor(() => {
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue("--background").trim(),
+    ).not.toBe("");
+  });
+}
+
 function getModelPickerTabOrder() {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-model-picker-tab]")).map(
     (element) => element.dataset.modelPickerTab ?? "",
@@ -451,6 +460,64 @@ describe("ProviderModelPicker", () => {
 
       await vi.waitFor(() => {
         expect(getModelPickerListText()).toContain("GPT-5 Codex");
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("lets a mouse drag the provider scrollbar to reach the last tab", async () => {
+    const mounted = await mountPicker({
+      model: "gpt-5-codex",
+      lockedProvider: null,
+      providers: [
+        TEST_PROVIDERS[0]!,
+        ...Array.from({ length: 16 }, (_, i) => ({
+          ...TEST_PROVIDERS[0]!,
+          instanceId: ProviderInstanceId.make(`codex_${i}`),
+          displayName: `Account ${i + 1}`,
+        })),
+      ],
+    });
+    try {
+      await waitForProductionStyles();
+      await openModelPicker();
+      const tabs = page.getByRole("tablist", { name: "Model tabs" }).element();
+      const last = tabs.lastElementChild!;
+      const viewport = tabs.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')!;
+      const rightEdge = () => viewport.getBoundingClientRect().right + 0.5;
+      const search = page.getByRole("button", { name: "Search models" });
+      const searchLeft = () => search.element().getBoundingClientRect().left;
+      const track = await vi.waitFor(() => {
+        const bar = viewport.parentElement!.querySelector<HTMLElement>(
+          '[data-slot="scroll-area-scrollbar"][data-orientation="horizontal"]',
+        );
+        expect(bar).toBeVisible();
+        return bar!;
+      });
+      const thumb = track.querySelector<HTMLElement>('[data-slot="scroll-area-thumb"]')!;
+      expect(last.getBoundingClientRect().left).toBeGreaterThan(rightEdge());
+
+      // Check visibility before clicking: Playwright would scroll the tab into view itself.
+      await userEvent.dragAndDrop(page.elementLocator(thumb), page.elementLocator(track), {
+        targetPosition: { x: track.clientWidth - 1, y: track.clientHeight / 2 },
+      });
+      await vi.waitFor(() => {
+        expect(last.getBoundingClientRect().right).toBeLessThanOrEqual(rightEdge());
+      });
+      expect(last.getAttribute("aria-selected")).toBe("false");
+      expect(searchLeft()).toBeGreaterThanOrEqual(viewport.getBoundingClientRect().right);
+      await userEvent.click(last);
+      await vi.waitFor(() => expect(last.getAttribute("aria-selected")).toBe("true"));
+
+      await search.click();
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => {
+        const selected = document.querySelector<HTMLElement>(
+          '[data-model-picker-tab][aria-selected="true"]',
+        )!;
+        expect(selected.dataset.modelPickerTab).toBe(last.getAttribute("data-model-picker-tab"));
+        expect(selected.getBoundingClientRect().right).toBeLessThan(searchLeft());
       });
     } finally {
       await mounted.cleanup();
