@@ -256,6 +256,7 @@ const makeComputer = (options: { readonly dbPath?: string } = {}) =>
 
     const boot = (
       patch: {
+        readonly providers?: ReadonlyArray<ServerProvider>;
         readonly ledger?: Partial<LinkRequestRepositoryShape>;
         readonly bootstrap?: Partial<ThreadBootstrapShape>;
         readonly engine?: Partial<OrchestrationEngineShape>;
@@ -272,7 +273,9 @@ const makeComputer = (options: { readonly dbPath?: string } = {}) =>
               Layer.succeed(OrchestrationEngineService, { ...engine, ...patch.engine }),
               Layer.succeed(ProjectionSnapshotQuery, { ...snapshots, ...patch.snapshots }),
               Layer.succeed(ProjectionTurnRepository, { ...turnsRepo, ...patch.turns }),
-              Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([PROVIDER]) }),
+              Layer.mock(ProviderRegistry)({
+                getProviders: Effect.succeed(patch.providers ?? [PROVIDER]),
+              }),
               Layer.mock(GitVcsDriver)({
                 execute: () =>
                   Effect.succeed({
@@ -453,6 +456,32 @@ it.layer(NodeServices.layer)("LinkRequests", (it) => {
       assert.equal(child?.remoteOrigin?.threadId, PARENT);
       // Never more access than the link allows.
       assert.equal(child?.runtimeMode, "auto");
+    }),
+  );
+
+  it.effect("rechecks a named community agent on the destination before starting", () =>
+    Effect.gen(function* () {
+      const computer = yield* makeComputer();
+      yield* computer.addLink(DEVICE, "allowed");
+      const instanceId = ProviderInstanceId.make("acp_cline");
+      const service = yield* computer.boot({
+        providers: [
+          {
+            ...PROVIDER,
+            instanceId,
+            driver: ProviderDriverKind.make("acpRegistry"),
+            auth: { status: "unknown" },
+          },
+        ],
+      });
+      const input = startInput("request-1");
+      const answer = yield* service.start(link(), {
+        ...input,
+        agent: { ...input.agent, instanceId },
+      });
+      assert.equal(answer.status, "refused");
+      assert.include(answer.reason, "Mac mini can't start that agent: it is ready");
+      assert.include(answer.reason, "per-use charges");
     }),
   );
 

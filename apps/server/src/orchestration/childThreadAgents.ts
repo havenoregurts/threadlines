@@ -1,12 +1,13 @@
 /**
- * Which agents a child thread may run on (docs/design/child-threads.md).
+ * Which agents a child thread may run on.
  *
- * A child needs a provider with a verified sign-in that isn't billed per use.
- * A community agent can be ready even when its sign-in is unknown. If the
- * parent is in plan mode, the provider must also support it so the child
- * never gets more access than its parent. `thread_agents` lists by these
- * rules, `thread_start` checks by them, and the user's approval is re-checked
- * by them before anything starts.
+ * An agent must not spend the user's money on its own. A child needs a
+ * verified sign-in that isn't billed per use. The community registry only
+ * checks that a session opens. It leaves sign-in unknown even when ready,
+ * so community agents can't take children. The provider must also honor
+ * the parent's plan mode so a child never gets more access than its parent.
+ * `thread_agents` lists providers by these rules, and `thread_start` checks
+ * the selected provider when an agent asks to start a thread.
  *
  * A child's reasoning is settled when it is asked for (settleChildReasoning)
  * and saved in its launch: a level the agent names, else the level the user
@@ -56,14 +57,15 @@ export const childAgentProviderName = (provider: ServerProvider): string =>
   inviteProviderName(provider);
 
 /**
- * Why a child cannot run on `provider` for a thread in `interactionMode`, as
- * the end of a sentence ("Claude is not available: <reason>"), or null.
+ * Why a child cannot run on `provider` in `interactionMode`, or null.
+ * Callers can prefix the reason with the agent's name and add a final period.
  */
 export function childAgentRefusal(
   provider: ServerProvider,
   interactionMode: ProviderInteractionMode,
 ): string | null {
   const available = provider.enabled && provider.installed && isProviderAvailable(provider);
+  const cannotPlan = interactionMode === "plan" && !PLAN_MODE_DRIVERS.has(provider.driver);
   if (
     available &&
     provider.driver === ACP_REGISTRY_DRIVER_KIND &&
@@ -71,7 +73,12 @@ export function childAgentRefusal(
     provider.runnable !== false &&
     provider.auth.status === "unknown"
   ) {
-    return "it is ready, but Threadlines can't verify its sign-in";
+    const reason =
+      "it is ready, but Threadlines can't verify its account or rule out per-use charges. " +
+      "Signing in again won't change that. The user can try a separate chat";
+    return cannotPlan
+      ? `${reason}, but Threadlines can't guarantee plan mode for this agent`
+      : reason;
   }
   if (
     !available ||
@@ -84,7 +91,7 @@ export function childAgentRefusal(
   if (inviteBilling(provider).perUse) {
     return "it is billed per use (an API key), and agents only start threads on plans";
   }
-  if (interactionMode === "plan" && !PLAN_MODE_DRIVERS.has(provider.driver)) {
+  if (cannotPlan) {
     return "it cannot work in plan mode, which this thread is in";
   }
   return null;

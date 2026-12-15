@@ -266,6 +266,7 @@ const makeRequests = () => {
 const makeWorld = (
   options: {
     readonly grant?: Partial<OutsideAgentLiveGrant>;
+    readonly providers?: ReadonlyArray<ServerProvider>;
     readonly threads?: ReadonlyArray<OrchestrationThread>;
     /** Turns per thread id (projection_turns rows), for message-following waits. */
     readonly turns?: ReadonlyMap<string, ReadonlyArray<ProjectionTurn>>;
@@ -471,7 +472,7 @@ const makeWorld = (
           scheduleAnswerWaiting: Effect.succeed(new Set()),
           scheduleAnswerChanges: Stream.empty,
         },
-        providers: Effect.succeed(PROVIDERS),
+        providers: Effect.succeed(options.providers ?? PROVIDERS),
         userDefaultModel: Effect.succeed(null),
         searchThreads: (input) =>
           Effect.sync(() => {
@@ -653,6 +654,34 @@ describe("connect tools: access", () => {
             .outcome,
         ).toBe("busy");
       }),
+  );
+
+  it.effect("gives an outside agent the same community refusal when listing and starting", () =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make("acp_cline");
+      const world = yield* makeWorld({
+        providers: [
+          {
+            ...PROVIDERS[0]!,
+            instanceId,
+            driver: ProviderDriverKind.make("acpRegistry"),
+            auth: { status: "unknown" },
+            displayName: "Cline",
+          },
+        ],
+      });
+      const listed = yield* world.handlers.agents(CALLER, { instanceId });
+      const result = yield* world.handlers.thread_start(
+        CALLER,
+        start({ agent: { instanceId, model: "gpt-6-astra" } }),
+      );
+      expect(listed.agents).toEqual([]);
+      expect(listed.unavailable).toHaveLength(1);
+      expect(listed.unavailable[0]!.reason).toContain("per-use charges");
+      expect(result.outcome).toBe("unavailable_agent");
+      expect(result.detail).toContain(listed.unavailable[0]!.reason);
+      expect(world.bootstrapped).toHaveLength(0);
+    }),
   );
 
   it.effect("refuses a See connection's start, send and stop, whatever its tool list showed", () =>

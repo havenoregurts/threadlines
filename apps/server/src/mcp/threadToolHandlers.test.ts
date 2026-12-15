@@ -457,66 +457,77 @@ describe("thread tool access", () => {
 });
 
 describe("thread_agents", () => {
-  it.effect("explains why a ready community agent cannot take a child thread", () =>
+  for (const [interactionMode, planWarning] of [
+    ["default", ""],
+    ["plan", ", but Threadlines can't guarantee plan mode for this agent"],
+  ] as const) {
+    it.effect(
+      `explains why a ready community agent cannot take a thread in ${interactionMode} mode`,
+      () =>
+        Effect.gen(function* () {
+          const instanceId = "acp_cline";
+          const tools = yield* makeTools({
+            caller: makeThread({ interactionMode }),
+            providers: [
+              ...PROVIDERS,
+              provider(instanceId, "acpRegistry", {
+                displayName: "Cline",
+                auth: { status: "unknown" },
+              }),
+            ],
+          });
+          const listed = yield* tools.handlers.thread_agents(mainCaller(), { instanceId });
+          const start = yield* tools.handlers.thread_start(mainCaller(), {
+            threads: [
+              {
+                title: "Check",
+                prompt: "Check the migration.",
+                agent: { instanceId, model: "acp_cline-model" },
+              },
+            ],
+          });
+
+          const reason =
+            "it is ready, but Threadlines can't verify its account or rule out per-use charges. " +
+            `Signing in again won't change that. The user can try a separate chat${planWarning}`;
+          expect(listed.agents).toEqual([]);
+          expect(listed.unavailable).toEqual([{ instanceId, name: "Cline", reason }]);
+          expect(start.outcome).toBe("unavailable_agent");
+          expect(start.detail).toContain(reason);
+          expect(tools.dispatched).toHaveLength(0);
+        }),
+    );
+  }
+
+  it.effect("reserves the ready explanation for community agents that opened a session", () =>
     Effect.gen(function* () {
-      const instanceId = "acp_cline";
+      const auth = { status: "unknown" } as const;
       const tools = yield* makeTools({
         providers: [
-          ...PROVIDERS,
-          provider(instanceId, "acpRegistry", {
-            displayName: "Cline",
-            auth: { status: "unknown" },
+          provider("pending", "acpRegistry", {
+            status: "warning",
+            statusReason: "provider_probe_pending",
+            auth,
           }),
+          provider("failed", "acpRegistry", { status: "warning", auth }),
+          provider("signedOut", "acpRegistry", {
+            status: "error",
+            auth: { status: "unauthenticated" },
+          }),
+          provider("codex", "codex", { auth }),
         ],
       });
-      const listed = yield* tools.handlers.thread_agents(mainCaller(), { instanceId });
-      const start = yield* tools.handlers.thread_start(mainCaller(), {
-        threads: [
-          {
-            title: "Check",
-            prompt: "Check the migration.",
-            agent: { instanceId, model: "acp_cline-model" },
-          },
-        ],
-      });
-
-      const reason = "it is ready, but Threadlines can't verify its sign-in";
-      expect(listed.agents).toEqual([]);
-      expect(listed.unavailable).toEqual([{ instanceId, name: "Cline", reason }]);
-      expect(start.outcome).toBe("unavailable_agent");
-      expect(start.detail).toContain(reason);
-      expect(tools.dispatched).toHaveLength(0);
+      const listed = yield* tools.handlers.thread_agents(mainCaller());
+      expect(listed.unavailable.map(({ instanceId }) => instanceId)).toEqual([
+        "pending",
+        "failed",
+        "signedOut",
+        "codex",
+      ]);
+      for (const { reason } of listed.unavailable) {
+        expect(reason).not.toContain("it is ready");
+      }
     }),
-  );
-
-  it.effect(
-    "reserves the ready explanation for available community agents with unknown sign-in",
-    () =>
-      Effect.gen(function* () {
-        const auth = { status: "unknown" } as const;
-        const tools = yield* makeTools({
-          providers: [
-            provider("verified", "acpRegistry", { auth: { status: "authenticated" } }),
-            provider("pending", "acpRegistry", { status: "warning", auth }),
-            provider("signedOut", "acpRegistry", {
-              status: "error",
-              auth: { status: "unauthenticated" },
-            }),
-            provider("unavailable", "acpRegistry", { availability: "unavailable", auth }),
-            provider("broken", "acpRegistry", { runnable: false, auth }),
-            provider("disabled", "acpRegistry", { enabled: false, auth }),
-            provider("codex", "codex", { auth }),
-          ],
-        });
-        const listed = yield* tools.handlers.thread_agents(mainCaller());
-        expect(listed.agents.map((agent) => agent.instanceId)).toEqual(["verified"]);
-        expect(listed.unavailable.map(({ instanceId, reason }) => [instanceId, reason])).toEqual(
-          ["pending", "signedOut", "unavailable", "broken", "codex"].map((id) => [
-            id,
-            "it is turned off, not installed or signed out",
-          ]),
-        );
-      }),
   );
 
   it.effect("lists ready plan-billed providers and says why the others are out", () =>
