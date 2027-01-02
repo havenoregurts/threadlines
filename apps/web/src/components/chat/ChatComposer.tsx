@@ -603,6 +603,7 @@ export interface ChatComposerProps {
   activeThreadModelSelection: ModelSelection | null | undefined;
   /** A new chat's agent until one is picked (fallbackNewThreadInstanceId); null once it is a thread. */
   newThreadInstanceId?: ProviderInstanceId | null;
+  newThreadDefault?: ModelSelection | null | undefined;
 
   // Context window
   activeThreadActivities: Thread["activities"] | undefined;
@@ -785,6 +786,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     providerStatuses,
     activeThreadModelSelection,
     newThreadInstanceId = null,
+    newThreadDefault,
     activeThreadActivities,
     notices,
     pullRequests,
@@ -1029,6 +1031,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedProvider,
     selectedInstanceId,
     threadModelSelection: activeThreadModelSelection,
+    newThreadDefault,
     settings,
   });
 
@@ -1975,8 +1978,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           model: addressedRoomAgent.modelSelection.model,
           modelOptions: pendingRoomAgentOptions ?? addressedRoomAgent.modelSelection.options,
           working: roomWorkingId != null && roomWorkingId === addressedRoomAgent.id,
-          onModelOptionsChange: (next: ReadonlyArray<ProviderOptionSelection> | undefined) =>
-            roomAgents.pickOptions(addressedRoomAgent.id, next ?? []),
+          onModelOptionsChange: (
+            next: ReadonlyArray<ProviderOptionSelection> | undefined,
+            changedOptionId: string,
+          ) => roomAgents.pickOptions(addressedRoomAgent.id, next ?? [], changedOptionId),
         }
       : null;
   const showRoomAgentTraits =

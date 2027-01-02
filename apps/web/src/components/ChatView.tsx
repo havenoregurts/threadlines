@@ -78,7 +78,11 @@ import {
   scopeThreadRef,
 } from "@threadlines/client-runtime";
 import { isAcpRegistryInstanceId } from "@threadlines/shared/acpRegistry";
-import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
+import {
+  createModelSelection,
+  findReasoningSelection,
+  normalizeModelSlug,
+} from "@threadlines/shared/model";
 import { normalizeTerminalActivityCommand } from "@threadlines/shared/terminalCommandTracker";
 import {
   projectScriptRuntimeEnv,
@@ -340,6 +344,7 @@ import {
   getAppModelOptionsForInstance,
   resolveAppModelSelectionForInstance,
   resolveListedModelForInstance,
+  selectionForNewThread,
 } from "../modelSelection";
 import { useScheduledRunLabel } from "../lib/scheduledTasksState";
 import { isTerminalFocused } from "../lib/terminalFocus";
@@ -10033,6 +10038,34 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
 
+  const newThreadPin =
+    serverConfig?.environment.environmentId === activeThread?.environmentId
+      ? serverConfig?.settings.newThreadModelSelection
+      : undefined;
+
+  // Keep an effort picked in this composer. A level inherited from the source
+  // transcript or the device's last-used model is only a fallback.
+  const startSelection = useCallback(
+    (selection: ModelSelection, roomEffortPicked?: boolean) => {
+      if (newThreadPin === undefined) return selection;
+      if (roomEffortPicked !== undefined) {
+        return selectionForNewThread(
+          selection,
+          providerStatuses,
+          roomEffortPicked ? selection : newThreadPin,
+        );
+      }
+      const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const picked = draft?.effortPicked ? composerDraftActiveModelSelection(draft) : null;
+      const explicit =
+        picked?.instanceId === selection.instanceId &&
+        picked.model === selection.model &&
+        findReasoningSelection(picked.options);
+      return selectionForNewThread(selection, providerStatuses, explicit ? picked : newThreadPin);
+    },
+    [composerDraftTarget, newThreadPin, providerStatuses],
+  );
+
   const buildForkModelSelection = useCallback(
     (
       instanceId: ProviderInstanceId,
@@ -10445,7 +10478,16 @@ export default function ChatView(props: ChatViewProps) {
       if (!modelSelection) {
         return;
       }
-      setForkDialogState((current) => (current ? { ...current, modelSelection } : current));
+      setForkDialogState((current) => {
+        if (
+          !current ||
+          (current.modelSelection.instanceId === instanceId &&
+            current.modelSelection.model === model)
+        ) {
+          return current;
+        }
+        return { ...current, modelSelection };
+      });
     },
     [buildForkModelSelection],
   );
@@ -10528,7 +10570,8 @@ export default function ChatView(props: ChatViewProps) {
           plain: false,
         }),
         ...(pastedRanges.length > 0 ? { pastedRanges } : {}),
-        modelSelection: state.modelSelection,
+        // The login's preferences can arrive while the branch dialog is open.
+        modelSelection: startSelection(state.modelSelection),
         runtimeMode,
         interactionMode,
         workspaceMode: "current",
@@ -10581,6 +10624,7 @@ export default function ChatView(props: ChatViewProps) {
     phase,
     resetLocalDispatch,
     runtimeMode,
+    startSelection,
   ]);
 
   const onImplementPlanInNewThread = useCallback(async () => {
@@ -10626,8 +10670,10 @@ export default function ChatView(props: ChatViewProps) {
     const implementationPrompt = buildPlanImplementationPrompt(planMarkdown);
     const outgoingImplementationPrompt = formatOutgoingPrompt(implementationPrompt);
     const nextThreadTitle = truncate(buildPlanImplementationThreadTitle(planMarkdown));
-    const nextThreadModelSelection: ModelSelection =
-      roomSend.modelSelection ?? ctxSelectedModelSelection;
+    const nextThreadModelSelection = startSelection(
+      roomSend.modelSelection ?? ctxSelectedModelSelection,
+      roomSend.effortPicked,
+    );
     // The plan's agent carries on; the computer's default agents join it.
     const startingAgents = serverConfig
       ? buildNewThreadParticipants({
@@ -10723,6 +10769,7 @@ export default function ChatView(props: ChatViewProps) {
     isUnavailableRoomInstanceId,
     navigate,
     providerInstanceEntries,
+    startSelection,
     resetLocalDispatch,
     roomsEnabled,
     runtimeMode,
@@ -12280,6 +12327,7 @@ export default function ChatView(props: ChatViewProps) {
                       isLocalDraftThread ? null : activeThread?.modelSelection
                     }
                     newThreadInstanceId={isLocalDraftThread ? fallbackInstanceId : null}
+                    newThreadDefault={isLocalDraftThread ? newThreadPin : undefined}
                     activeThreadActivities={activeThread ? threadActivities : undefined}
                     notices={dockedComposerNotices}
                     pullRequests={composerPullRequests}

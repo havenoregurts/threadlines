@@ -12,9 +12,14 @@ import {
   ThreadId,
   ThreadParticipantId,
 } from "@threadlines/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { DraftId, useComposerDraftStore } from "./composerDraftStore";
+import {
+  deriveEffectiveComposerModelState,
+  DraftId,
+  useComposerDraftStore,
+} from "./composerDraftStore";
 import { useSavedEnvironmentRuntimeStore } from "./environments/runtime";
 import { deriveDisplayProviderInstanceEntries } from "./providerInstances";
 import {
@@ -265,6 +270,145 @@ describe("new thread defaults on a draft", () => {
       .getState()
       .patch(desktop, { serverConfig: computerConfig(desktop) });
     expect(readComputerConfig(desktop)?.environment.environmentId).toBe(desktop);
+  });
+
+  const phone = () => {
+    const last = {
+      ...astra,
+      options: [
+        { id: "reasoningEffort", value: "medium" },
+        { id: "fastMode", value: false },
+      ],
+    };
+    const config = computerConfig(desktop);
+    const codex = providers[1]!;
+    const host = {
+      ...config,
+      providers: [
+        {
+          ...codex,
+          models: [
+            {
+              ...codex.models[0]!,
+              configuredReasoningEffort: "ultra",
+              capabilities: {
+                inputModalities: ["text"],
+                supportsPersonality: false,
+                optionDescriptors: [
+                  {
+                    id: "reasoningEffort",
+                    type: "select",
+                    label: "Reasoning",
+                    options: [
+                      { id: "medium", label: "Medium", isDefault: true },
+                      { id: "ultra", label: "Ultra" },
+                    ],
+                    currentValue: "medium",
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    } as const;
+    useComposerDraftStore.setState({
+      stickyModelSelectionByProvider: { [CODEX]: last },
+      stickyActiveProvider: CODEX,
+    });
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(scopeProjectRef(desktop, projectId), draftId, {
+      threadId: ThreadId.make("thread-from-phone"),
+    });
+    const effective = (newThreadDefault: typeof last | null | undefined) =>
+      deriveEffectiveComposerModelState({
+        draft: useComposerDraftStore.getState().getComposerDraft(draftId),
+        newThreadDefault,
+        providers: host.providers,
+        selectedProvider: host.providers[0].driver,
+        selectedInstanceId: CODEX,
+        threadModelSelection: newThreadDefault === undefined ? last : null,
+        settings: DEFAULT_UNIFIED_SETTINGS,
+      }).modelOptions?.[CODEX];
+    return { host, last, store, effective };
+  };
+
+  it("uses the login's preference when the catalog arrives after typing, until a deliberate pick", async () => {
+    const { host, last, store, effective } = phone();
+    const pending = applyNewThreadDefaultsToDraft(draftId, desktop);
+    store.setPrompt(draftId, "Start here");
+    setServerConfigSnapshot(host);
+    await pending;
+    expect(effective(null)).toContainEqual({ id: "reasoningEffort", value: "ultra" });
+    expect(effective(undefined)).toEqual(last.options);
+    expect(effective(last)).toEqual(last.options);
+    // A model-only tap must not turn the old stored effort into a deliberate pick.
+    store.setModelSelection(draftId, astra);
+    expect(effective(null)).toContainEqual({ id: "reasoningEffort", value: "ultra" });
+    expect(effective(last)).toEqual(last.options);
+    // Selecting Medium in the picker matches storage, but changes the effective effort.
+    store.setProviderModelOptions(draftId, host.providers[0].driver, last.options, {
+      instanceId: CODEX,
+      model: last.model,
+      persistSticky: true,
+      changedOptionId: "reasoningEffort",
+    });
+    expect(effective(null)).toEqual(last.options);
+  });
+
+  it.each([
+    { selection: astra, expected: "ultra" },
+    {
+      selection: { ...astra, options: [{ id: "reasoningEffort", value: "medium" }] },
+      expected: "medium",
+    },
+  ])("uses $expected when the catalog arrives after a speed toggle", ({ selection, expected }) => {
+    const { host, store, effective } = phone();
+    store.setModelSelection(draftId, selection);
+    const fast = { id: "fastMode", value: true };
+
+    // The picker includes the displayed effort even when only the speed changed.
+    store.setProviderModelOptions(
+      draftId,
+      host.providers[0].driver,
+      [{ id: "reasoningEffort", value: "medium" }, fast],
+      { ...astra, persistSticky: true, changedOptionId: "fastMode" },
+    );
+
+    expect(effective(null)).toEqual([{ id: "reasoningEffort", value: expected }, fast]);
+  });
+
+  it("applies a late matching pin even when the phone saved no effort", () => {
+    const { host, last } = phone();
+    const options = deriveEffectiveComposerModelState({
+      draft: { activeProvider: CODEX, modelSelectionByProvider: { [CODEX]: astra } },
+      providers: host.providers,
+      selectedProvider: host.providers[0].driver,
+      selectedInstanceId: CODEX,
+      threadModelSelection: null,
+      newThreadDefault: last,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+    }).modelOptions?.[CODEX];
+    expect(options).toEqual([{ id: "reasoningEffort", value: "medium" }]);
+  });
+
+  it("starts with the computer's configured effort over the phone's last pick, unless pinned", async () => {
+    const { host, last } = phone();
+    setServerConfigSnapshot(host);
+    await applyNewThreadDefaultsToDraft(draftId, desktop);
+    const pick = () =>
+      useComposerDraftStore.getState().getComposerDraft(draftId)?.modelSelectionByProvider[CODEX];
+    expect(pick()?.options).toEqual([
+      { id: "reasoningEffort", value: "ultra" },
+      { id: "fastMode", value: false },
+    ]);
+    expect(useComposerDraftStore.getState().stickyModelSelectionByProvider[CODEX]).toEqual(last);
+    setServerConfigSnapshot({
+      ...host,
+      settings: { ...host.settings, newThreadModelSelection: last },
+    });
+    await applyNewThreadDefaultsToDraft(draftId, desktop);
+    expect(pick()).toEqual(last);
   });
 
   it("ignores a computer's settings that arrive after the draft moved on", async () => {

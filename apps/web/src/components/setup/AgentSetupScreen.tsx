@@ -45,6 +45,7 @@ import { ensureProjectAtPath } from "../../lib/projectAtPath";
 import { normalizeProjectPathForComparison } from "../../lib/projectPaths";
 import { waitForProjectInStore } from "../../lib/waitForProject";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
+import { selectionForNewThread } from "../../modelSelection";
 import {
   defaultModelSelectionFor,
   fallbackNewThreadInstanceId,
@@ -300,19 +301,31 @@ export function AgentSetupScreen() {
   const modelSelection =
     config === null || agent === null
       ? null
-      : chosenSelection
-        ? offeredModelSelection(config, chosenSelection)
-        : defaultModelSelectionFor(config, agent.instanceId);
-  // Remembered for the next thread too, as a pick in the chat is. Switching to
-  // another agent starts this thread with the reasoning last used there. Another
-  // model of the agent shown keeps the reasoning shown.
+      : selectionForNewThread(
+          chosenSelection
+            ? offeredModelSelection(config, chosenSelection)
+            : defaultModelSelectionFor(config, agent.instanceId),
+          providers,
+          chosenSelection === pickedSelection ? pickedSelection : savedSelection,
+        );
   const pickModelSelection = (selection: ModelSelection) => {
-    useComposerDraftStore.getState().setStickyModelSelection(selection);
-    setPickedSelection(
-      selection.instanceId === modelSelection?.instanceId
+    const store = useComposerDraftStore.getState();
+    const sameAgent = selection.instanceId === modelSelection?.instanceId;
+    // On a model change the picker carries the previous options. Only a change
+    // on the current model counts as an explicit effort choice for that model.
+    const picked = selectionForNewThread(
+      sameAgent
         ? selection
-        : createModelSelection(selection.instanceId, selection.model, lastUsedSelection()?.options),
+        : createModelSelection(
+            selection.instanceId,
+            selection.model,
+            store.stickyModelSelectionByProvider[selection.instanceId]?.options,
+          ),
+      providers,
+      sameAgent && selection.model === modelSelection.model ? selection : savedSelection,
     );
+    store.setStickyModelSelection(picked);
+    setPickedSelection(picked);
   };
   const runtimeMode = pickedRuntimeMode ?? config?.settings.newThreadRuntimeMode;
   const generalChatsProject = useStore((state) =>

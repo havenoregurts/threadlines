@@ -1912,6 +1912,28 @@ export function withProjectScripts(
   };
 }
 
+/** Catalog and account deliberately disagree so a launch test can tell which won. */
+export const configuredCodexModel = {
+  slug: "gpt-6-astra",
+  name: "GPT-6 Astra",
+  isCustom: false,
+  configuredReasoningEffort: "ultra",
+  capabilities: createModelCapabilities({
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Reasoning",
+        type: "select",
+        options: [
+          { id: "medium", label: "Medium", isDefault: true },
+          { id: "ultra", label: "Ultra" },
+        ],
+        currentValue: "medium",
+      },
+    ],
+  }),
+};
+
 /** The test computer's Codex, listing models the model picker can show. */
 export function withCodexModels(nextFixture: TestFixture): void {
   nextFixture.serverConfig = {

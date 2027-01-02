@@ -426,6 +426,8 @@ export type ServerProviderAccountUsage = typeof ServerProviderAccountUsage.Type;
 export const ServerProviderModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
+  /** The login's effort for new threads, only when this model explicitly offers it. */
+  configuredReasoningEffort: Schema.optional(TrimmedNonEmptyString),
   description: Schema.optional(TrimmedNonEmptyString),
   shortName: Schema.optional(TrimmedNonEmptyString),
   subProvider: Schema.optional(TrimmedNonEmptyString),

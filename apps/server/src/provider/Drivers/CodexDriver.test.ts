@@ -20,6 +20,7 @@ import * as Scope from "effect/Scope";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { checkCodexProviderStatus } from "../Layers/CodexProvider.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import {
   CODEX_SCHEDULED_PROBE_TTL_MS,
@@ -288,7 +289,22 @@ const answers = {
     rateLimitResetCredits: { availableCount: 1 },
   },
   "account/rateLimitResetCredit/consume": { outcome: "reset" },
-  "model/list": { data: [] },
+  "modelProvider/list": {
+    defaultProviderId: "openai",
+    canChangeDefault: true,
+    data: [{ id: "openai", name: "OpenAI", canEdit: false, settings: { type: "openai" } }],
+  },
+  "config/read": { config: { model_reasoning_effort: "ultra" }, origins: {} },
+  "model/list": {
+    data: [{
+      id: "astra", model: "astra", displayName: "Astra", description: "",
+      hidden: false, isDefault: true, defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "medium", description: "Balanced" },
+        { reasoningEffort: "ultra", description: "Deep" },
+      ],
+    }],
+  },
   "skills/list": { data: [] },
 };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
@@ -308,35 +324,59 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
+/** Give each probe its own executable, sign-in and Codex home. */
+const makeStandInCodex = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-codex-" });
+  const scriptPath = path.join(dir, "stand-in-codex.cjs");
+  const isWindows = process.platform === "win32";
+  const binaryPath = path.join(dir, isWindows ? "codex.cmd" : "codex");
+  yield* fs.writeFileString(scriptPath, STAND_IN_CODEX);
+  yield* fs.writeFileString(
+    binaryPath,
+    isWindows
+      ? `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
+  );
+  yield* fs.chmod(binaryPath, 0o755);
+  const signInAs = (userId: string | null, workspaceId: string, holdRefresh = false) =>
+    fs.writeFileString(
+      path.join(dir, "sign-in.json"),
+      JSON.stringify({ userId, workspaceId, holdRefresh }),
+    );
+  yield* signInAs("user-a", "personal");
+  const settings = decodeCodexSettings({ binaryPath, homePath: path.join(dir, "home") });
+  return { dir, settings, signInAs };
+});
+
+it.live("reads the OpenAI account's configured effort separately from the catalog default", () =>
+  Effect.gen(function* () {
+    const { settings } = yield* makeStandInCodex;
+
+    const { models } = yield* checkCodexProviderStatus(settings);
+
+    const model = models.find((entry) => entry.slug === "astra");
+    const reasoning = model?.capabilities?.optionDescriptors?.find(
+      (option) => option.id === "reasoningEffort",
+    );
+    assert.strictEqual(model?.configuredReasoningEffort, "ultra");
+    assert.strictEqual(reasoning?.currentValue, "medium");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 describe("CodexDriver usage resets", () => {
   it.live("uses a reset only for the account it was shown for", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "threadlines-codex-reset-" });
-      const scriptPath = path.join(dir, "stand-in-codex.cjs");
-      const isWindows = process.platform === "win32";
-      const binaryPath = path.join(dir, isWindows ? "codex.cmd" : "codex");
-      yield* fs.writeFileString(scriptPath, STAND_IN_CODEX);
-      yield* fs.writeFileString(
-        binaryPath,
-        isWindows
-          ? `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`
-          : `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
-      );
-      yield* fs.chmod(binaryPath, 0o755);
-      const signInAs = (userId: string | null, workspaceId: string, holdRefresh = false) =>
-        fs.writeFileString(
-          path.join(dir, "sign-in.json"),
-          JSON.stringify({ userId, workspaceId, holdRefresh }),
-        );
+      const { dir, settings, signInAs } = yield* makeStandInCodex;
       const resetsUsed = fs
         .readFileString(path.join(dir, "requests.log"))
         .pipe(
           Effect.map((log) => log.split("\n").filter((line) => line.endsWith("/consume")).length),
         );
 
-      yield* signInAs("user-a", "personal");
       const providerScope = yield* Scope.fork(yield* Effect.scope);
       const children: ChildProcessSpawner.ChildProcessHandle[] = [];
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -349,7 +389,7 @@ describe("CodexDriver usage resets", () => {
         accentColor: undefined,
         environment: [],
         enabled: true,
-        config: decodeCodexSettings({ binaryPath, homePath: path.join(dir, "home") }),
+        config: settings,
       }).pipe(
         Scope.provide(providerScope),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, trackedSpawner),

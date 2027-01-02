@@ -65,8 +65,11 @@ export const pickRoomAgentOptions = (
   threadRef: ScopedThreadRef,
   participantId: ThreadParticipantId,
   options: ReadonlyArray<ProviderOptionSelection>,
+  changedOptionId: string,
 ) => {
-  useRoomRecipientStore.getState().setAgentOptions(threadRef, participantId, options);
+  useRoomRecipientStore
+    .getState()
+    .setAgentOptions(threadRef, participantId, options, changedOptionId);
   void updateRoomAgent(threadRef, participantId, { modelOptions: options }).catch(() => undefined);
 };
 

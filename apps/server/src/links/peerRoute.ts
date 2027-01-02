@@ -208,7 +208,7 @@ export const makePeerRpcLayer = (input: {
           const defaultAgent = defaults?.newThreadModelSelection ?? null;
           // What each agent keeps of a moved thread.
           const agents = yield* Effect.forEach(
-            listThreadAgents(all, { interactionMode: "default" }).agents,
+            listThreadAgents(all, { interactionMode: "default", userDefault: defaultAgent }).agents,
             (agent): Effect.Effect<PeerAgent> =>
               Option.isNone(providerService)
                 ? Effect.succeed(agent)

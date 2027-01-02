@@ -184,6 +184,7 @@ function TraitRows(props: { target: ModelPickerTraitsTarget }) {
       buildProviderOptionSelectionsFromDescriptors(
         replaceDescriptorCurrentValue(descriptors, descriptorId, value),
       ),
+      descriptorId,
     );
 
   return (

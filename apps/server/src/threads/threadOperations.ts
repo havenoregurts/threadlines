@@ -362,6 +362,8 @@ export function listThreadAgents(
     readonly interactionMode: ProviderInteractionMode;
     /** List only this provider, with every model. */
     readonly only?: string | undefined;
+    /** The destination's pinned model and effort when describing it to a linked computer. */
+    readonly userDefault?: ModelSelection | null;
   },
 ): {
   readonly agents: Array<PeerAgent>;
@@ -389,7 +391,7 @@ export function listThreadAgents(
     const models = provider.models
       .filter((model) => model.isHidden !== true)
       .map((model) => {
-        const reasoningSetting = modelReasoningSetting(model.capabilities);
+        const reasoningSetting = modelReasoningSetting(provider, model, input.userDefault);
         return {
           model: model.slug,
           name: model.shortName ?? model.name,

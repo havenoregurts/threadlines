@@ -203,6 +203,7 @@ export type AgentThreadAgent = typeof AgentThreadAgent.Type;
  */
 export const PeerModelReasoning = Schema.Struct({
   option: Schema.String,
+  configuredDefault: Schema.optional(Schema.String),
   levels: Schema.Array(Schema.Struct({ id: Schema.String, label: Schema.String })),
 });
 export type PeerModelReasoning = typeof PeerModelReasoning.Type;

@@ -1026,6 +1026,7 @@ const toDisplayName = (model: CodexSchema.V2ModelListResponse__Model): string =>
 
 export function parseCodexModelListResponse(
   response: CodexSchema.V2ModelListResponse,
+  configuredEffort?: string,
 ): ReadonlyArray<ServerProviderModel> {
   return response.data.map((model) => {
     const mapped: Types.Mutable<ServerProviderModel> = {
@@ -1034,6 +1035,12 @@ export function parseCodexModelListResponse(
       isCustom: false,
       capabilities: mapCodexModelCapabilities(model),
     };
+    // A custom model can borrow capabilities. Only a model that listed the level gets the preference.
+    if (
+      configuredEffort &&
+      model.supportedReasoningEfforts.some((option) => option.reasoningEffort === configuredEffort)
+    )
+      mapped.configuredReasoningEffort = configuredEffort;
     const description = optionalString(model.description);
     const availabilityMessage = optionalString(model.availabilityNux?.message);
     const upgrade = optionalString(model.upgrade);
@@ -1216,21 +1223,19 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     } satisfies CodexAppServerProviderSnapshot;
   }
 
-  const [skillsResponse, models, rateLimits, tokenUsage, accountSessions, gateway, securitySetup] =
+  const [skillsResponse, catalog, rateLimits, tokenUsage, accountSessions, config, securitySetup] =
     yield* Effect.all(
       [
         client.request("skills/list", {
           cwds: [input.cwd],
         }),
-        requestCodexModelCatalog(client).pipe(
-          Effect.map((data) => parseCodexModelListResponse({ data })),
-        ),
+        requestCodexModelCatalog(client),
         client.request("account/rateLimits/read", null).pipe(Effect.orElseSucceed(() => undefined)),
         client.request("account/usage/read", {}).pipe(Effect.orElseSucceed(() => undefined)),
         accountResponse.account?.type === "chatgpt"
           ? readCodexAccountSessions(client)
           : Effect.succeed(undefined),
-        readCodexGatewayConfig(client, modelProviders),
+        readCodexProviderConfig(client, modelProviders),
         accountResponse.account?.type === "chatgpt"
           ? readCodexSecuritySetup(client)
           : Effect.succeed(undefined),
@@ -1238,6 +1243,8 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       { concurrency: "unbounded" },
     );
 
+  const { gateway, configuredEffort } = config;
+  const models = parseCodexModelListResponse({ data: catalog }, configuredEffort);
   return {
     account: accountResponse,
     ...(accountSessions ? { accountSessions } : {}),
@@ -1341,19 +1348,20 @@ export function codexGatewayConfigFromReads(
   };
 }
 
-/** Reads Codex's config only when its chats run somewhere other than OpenAI. */
-const readCodexGatewayConfig = (
+/** Keep only the account's effort and the gateway fields needed for routing. */
+const readCodexProviderConfig = (
   client: CodexClient.CodexAppServerClientShape,
   providers: CodexSchema.V2ModelProviderListResponse | undefined,
 ) =>
-  codexNonOpenAiDefaultProvider(providers) === undefined
-    ? Effect.succeed(undefined)
-    : client.request("config/read", {}).pipe(
-        Effect.timeoutOption(CODEX_OPTIONAL_READ_TIMEOUT),
-        Effect.map(Option.getOrUndefined),
-        Effect.orElseSucceed(() => undefined),
-        Effect.map((config) => codexGatewayConfigFromReads(providers, config)),
-      );
+  client.request("config/read", {}).pipe(
+    Effect.timeoutOption(CODEX_OPTIONAL_READ_TIMEOUT),
+    Effect.map(Option.getOrUndefined),
+    Effect.orElseSucceed(() => undefined),
+    Effect.map((config) => ({
+      configuredEffort: optionalString(config?.config.model_reasoning_effort),
+      gateway: codexGatewayConfigFromReads(providers, config),
+    })),
+  );
 
 /**
  * The model list with the model Codex's config names, as the default. On a
@@ -1467,7 +1475,8 @@ export const probeCodexGateway = Effect.fn("probeCodexGateway")(function* (input
   yield* initializeCodexAppServerClient(client);
   const modelProviders = yield* readCodexModelProviders(client);
   if (!modelProviders) return undefined;
-  const gateway = yield* readCodexGatewayConfig(client, modelProviders);
+  if (!codexNonOpenAiDefaultProvider(modelProviders)) return { modelProviders };
+  const { gateway } = yield* readCodexProviderConfig(client, modelProviders);
   return { modelProviders, ...(gateway ? { gateway } : {}) } satisfies Pick<
     CodexAppServerProviderSnapshot,
     "modelProviders" | "gateway"

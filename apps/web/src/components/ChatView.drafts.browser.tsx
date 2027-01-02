@@ -32,6 +32,8 @@ import {
   PROJECT_DRAFT_KEY,
   NOW_ISO,
   DEFAULT_VIEWPORT,
+  PHONE_VIEWPORT,
+  configuredCodexModel,
   createDraftOnlySnapshot,
   createSnapshotForTargetUser,
   findComposerProviderModelPicker,
@@ -79,6 +81,7 @@ describe("ChatView (full app): new threads and drafts", () => {
   async function mountFirstDraft(
     general: boolean,
     configureFixture?: Parameters<typeof mountChatView>[0]["configureFixture"],
+    viewport = DEFAULT_VIEWPORT,
   ) {
     const projectId = general ? GENERAL_CHATS_PROJECT_ID : PROJECT_ID;
     const draftId = DraftId.make("draft-starter");
@@ -100,7 +103,7 @@ describe("ChatView (full app): new threads and drafts", () => {
       },
     });
     const mounted = await mountChatView({
-      viewport: DEFAULT_VIEWPORT,
+      viewport,
       initialPath: `/draft/${draftId}`,
       ...(configureFixture ? { configureFixture } : {}),
       snapshot: {
@@ -168,6 +171,35 @@ describe("ChatView (full app): new threads and drafts", () => {
       await expect.element(prompts).toBeVisible();
       setOtherThread(NOW_ISO);
       await expect.element(prompts).not.toBeInTheDocument();
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("sends the first message on a phone at the login's effort", async () => {
+    const { mounted } = await mountFirstDraft(
+      true,
+      (fixture) => {
+        fixture.serverConfig = {
+          ...fixture.serverConfig,
+          providers: [{ ...fixture.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+        };
+      },
+      PHONE_VIEWPORT,
+    );
+    try {
+      await waitForComposerEditor();
+      await page.getByRole("button", { name: "What can you help me with?" }).click();
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((request) => request.type === "thread.turn.start")).toMatchObject([
+          {
+            modelSelection: {
+              model: configuredCodexModel.slug,
+              options: [{ id: "reasoningEffort", value: "ultra" }],
+            },
+          },
+        ]),
+      );
     } finally {
       await mounted.cleanup();
     }

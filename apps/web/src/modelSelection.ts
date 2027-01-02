@@ -10,6 +10,9 @@ import {
 } from "@threadlines/contracts";
 import {
   createModelSelection,
+  findReasoningOptionDescriptor,
+  findReasoningSelection,
+  isReasoningOptionId,
   normalizeModelSlug,
   resolveSelectableModel,
 } from "@threadlines/shared/model";
@@ -29,6 +32,48 @@ import { sortModelsForProviderInstance } from "./modelOrdering";
 const MAX_CUSTOM_MODEL_COUNT = 32;
 export const MAX_CUSTOM_MODEL_LENGTH = 256;
 const DEFAULT_TEXT_GENERATION_INSTANCE_ID = ProviderInstanceId.make("codex");
+
+/** A speed toggle sends all options, including any inherited effort. Only an effort pick pins it. */
+export function effortPickedAfterChange(
+  options: ModelSelection["options"],
+  changedOptionId: string | undefined,
+  alreadyPicked: boolean | undefined,
+): boolean {
+  return (
+    !!findReasoningSelection(options) &&
+    (changedOptionId === undefined ||
+      isReasoningOptionId(changedOptionId) ||
+      alreadyPicked === true)
+  );
+}
+
+/** A deliberate pick for this login and model wins over its configured effort and the last-used value. */
+export function selectionForNewThread(
+  inherited: ModelSelection,
+  providers: ReadonlyArray<ServerProvider>,
+  preferred?: ModelSelection | null,
+): ModelSelection {
+  const provider = providers.find((entry) => entry.instanceId === inherited.instanceId);
+  const model = provider?.models.find((entry) => entry.slug === inherited.model);
+  if (!model?.configuredReasoningEffort) return inherited;
+  const effort = findReasoningOptionDescriptor(model.capabilities?.optionDescriptors ?? []);
+  if (!effort) return inherited;
+  const pick =
+    preferred?.instanceId === inherited.instanceId && preferred.model === inherited.model
+      ? findReasoningSelection(preferred.options)
+      : undefined;
+  const value =
+    pick?.id === effort.id && effort.options.some((level) => level.id === pick.value)
+      ? pick.value
+      : model.configuredReasoningEffort;
+  return {
+    ...inherited,
+    options: [
+      { id: effort.id, value },
+      ...(inherited.options ?? []).filter((option) => !isReasoningOptionId(option.id)),
+    ],
+  };
+}
 
 /**
  * Resolve the custom-model list for a given instance, preferring the

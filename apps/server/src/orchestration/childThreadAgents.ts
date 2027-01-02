@@ -9,24 +9,24 @@
  * by them before anything starts.
  *
  * A child's reasoning is settled when it is asked for (settleChildReasoning)
- * and saved in its launch: a level the agent names, else the level the user
- * set for an agent in the asking thread on the same model, so an agent that
- * picks a model already in the room doesn't drop to the provider's default.
+ * and saved in its launch. For thread_start an explicit level wins, then
+ * the destination's new-thread preference, then the asking room's level.
  */
 import {
   ACP_REGISTRY_DRIVER_KIND,
   isProviderAvailable,
-  type ModelCapabilities,
   type ModelSelection,
   type PeerModelReasoning,
   type ProviderInteractionMode,
   type ProviderOptionSelection,
   type ServerProvider,
+  type ServerProviderModel,
 } from "@threadlines/contracts";
 import {
   findReasoningOptionDescriptor,
   findReasoningSelection,
   getPromotedChoiceReplacement,
+  offersSelectedReasoning,
 } from "@threadlines/shared/model";
 
 import { inviteBilling, inviteProviderName } from "./agentInvites.ts";
@@ -147,24 +147,39 @@ export function childModelRefusal(input: {
  * computer's peer.describe shares them. Null when it has none to choose.
  */
 export function modelReasoningSetting(
-  caps: ModelCapabilities | null | undefined,
+  provider: ServerProvider,
+  model: ServerProviderModel,
+  userDefault?: ModelSelection | null,
 ): PeerModelReasoning | null {
-  const descriptor = findReasoningOptionDescriptor(caps?.optionDescriptors ?? []);
-  return descriptor === undefined || descriptor.options.length === 0
-    ? null
-    : {
-        option: descriptor.id,
-        levels: descriptor.options.map((level) => ({ id: level.id, label: level.label })),
-      };
+  const descriptor = findReasoningOptionDescriptor(model.capabilities?.optionDescriptors ?? []);
+  if (descriptor === undefined || descriptor.options.length === 0) return null;
+
+  // Resolve the pin on the destination, keeping ordinary room inheritance for unconfigured logins.
+  let configuredDefault = model.configuredReasoningEffort;
+  if (
+    configuredDefault &&
+    userDefault?.instanceId === provider.instanceId &&
+    userDefault.model === model.slug &&
+    offersSelectedReasoning(model.capabilities, userDefault.options)
+  ) {
+    configuredDefault = reasoningLevel(userDefault) ?? configuredDefault;
+  }
+  return {
+    option: descriptor.id,
+    ...(configuredDefault ? { configuredDefault } : {}),
+    levels: descriptor.options.map((level) => ({ id: level.id, label: level.label })),
+  };
 }
 
 /** The reasoning setting of a provider's model; undefined when the provider doesn't list it. */
 export function providerModelReasoning(
   provider: ServerProvider | undefined,
   model: string,
+  userDefault?: ModelSelection | null,
 ): PeerModelReasoning | null | undefined {
-  const listed = provider?.models.find((entry) => entry.slug === model);
-  return listed === undefined ? undefined : modelReasoningSetting(listed.capabilities);
+  if (provider === undefined) return undefined;
+  const listed = provider.models.find((entry) => entry.slug === model);
+  return listed === undefined ? undefined : modelReasoningSetting(provider, listed, userDefault);
 }
 
 const normalizeLevel = (value: string): string =>

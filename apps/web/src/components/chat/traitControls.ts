@@ -65,7 +65,10 @@ export type TraitsPersistence =
     }
   | {
       threadRef?: undefined;
-      onModelOptionsChange: (nextOptions: ProviderOptions | undefined) => void;
+      onModelOptionsChange: (
+        nextOptions: ProviderOptions | undefined,
+        changedOptionId: string,
+      ) => void;
     };
 
 export function replaceDescriptorCurrentValue(
@@ -426,13 +429,13 @@ export function useTraitsUpdater(input: {
   instanceId?: ProviderInstanceId | undefined;
   model: string | null | undefined;
   persistence: TraitsPersistence;
-}): (nextOptions: ProviderOptions | undefined) => void {
+}): (nextOptions: ProviderOptions | undefined, changedOptionId: string) => void {
   const { provider, instanceId, model, persistence } = input;
   const setProviderModelOptions = useComposerDraftStore((store) => store.setProviderModelOptions);
   return useCallback(
-    (nextOptions: ProviderOptions | undefined) => {
+    (nextOptions: ProviderOptions | undefined, changedOptionId: string) => {
       if ("onModelOptionsChange" in persistence) {
-        persistence.onModelOptionsChange(nextOptions);
+        persistence.onModelOptionsChange(nextOptions, changedOptionId);
         return;
       }
       const threadTarget = persistence.threadRef ?? persistence.draftId;
@@ -440,6 +443,7 @@ export function useTraitsUpdater(input: {
         return;
       }
       setProviderModelOptions(threadTarget, provider, nextOptions, {
+        changedOptionId,
         ...(instanceId ? { instanceId } : {}),
         model,
         persistSticky: true,

@@ -32,11 +32,20 @@ import * as Schema from "effect/Schema";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import { DeepMutable } from "effect/Types";
-import { createModelSelection, normalizeModelSlug } from "@threadlines/shared/model";
+import {
+  createModelSelection,
+  findReasoningSelection,
+  normalizeModelSlug,
+} from "@threadlines/shared/model";
 import { pastesStillIn } from "@threadlines/shared/pastedText";
 import { useMemo } from "react";
 import { getLocalStorageItem } from "./hooks/useLocalStorage";
-import { resolveAppModelSelection, resolveAppModelSelectionForInstance } from "./modelSelection";
+import {
+  effortPickedAfterChange,
+  resolveAppModelSelection,
+  resolveAppModelSelectionForInstance,
+  selectionForNewThread,
+} from "./modelSelection";
 import {
   DEFAULT_INTERACTION_MODE,
   DEFAULT_COMPOSER_RUNTIME_MODE,
@@ -538,6 +547,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   modelSelectionByProvider: Schema.optionalKey(Schema.Record(ProviderInstanceId, ModelSelection)),
   activeProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
   modelPicked: Schema.optionalKey(Schema.Boolean),
+  effortPicked: Schema.optionalKey(Schema.Boolean),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
 });
@@ -611,6 +621,7 @@ const decodeDraftRoom = Schema.decodeUnknownOption(DraftRoomSchema);
 
 /** What a computer's settings say a new thread starts with, ready for a draft. */
 export interface NewThreadDraftDefaults {
+  readonly providers?: ReadonlyArray<ServerProvider>;
   /** Null: the model last picked on this device. */
   readonly modelSelection: ModelSelection | null;
   /** Null: no agents beside the thread's own. */
@@ -708,6 +719,8 @@ export interface ComposerThreadDraftState {
    * model stays when the draft moves to another computer.
    */
   modelPicked?: true;
+  /** An effort chosen for the unsent message. Clicking a model alone doesn't set this. */
+  effortPicked?: true;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
 }
@@ -1017,6 +1030,7 @@ interface ComposerDraftStoreState {
       instanceId?: ProviderInstanceId | null | undefined;
       model?: string | null | undefined;
       persistSticky?: boolean;
+      changedOptionId?: string;
     },
   ) => void;
   setRuntimeMode: (
@@ -1083,6 +1097,7 @@ export interface EffectiveComposerModelState {
 }
 
 interface ComposerDraftModelState {
+  effortPicked?: true;
   activeProvider: ProviderInstanceId | null;
   modelSelectionByProvider: Partial<Record<ProviderInstanceId, ModelSelection>>;
 }
@@ -1365,6 +1380,7 @@ function normalizeTranscriptHighlightContextsForThread(
 function withStickyModel(
   base: ComposerThreadDraftState,
   sticky: Pick<ComposerDraftStoreState, "stickyModelSelectionByProvider" | "stickyActiveProvider">,
+  providers?: ReadonlyArray<ServerProvider>,
 ): ComposerThreadDraftState | null {
   const stickyMap = sticky.stickyModelSelectionByProvider;
   if (Object.keys(stickyMap).length === 0 && sticky.stickyActiveProvider === null) {
@@ -1374,7 +1390,9 @@ function withStickyModel(
   for (const [provider, selection] of Object.entries(stickyMap)) {
     if (selection) {
       // The key comes from the instance-keyed sticky map.
-      nextMap[provider as ProviderInstanceId] = selection;
+      nextMap[provider as ProviderInstanceId] = providers
+        ? selectionForNewThread(selection, providers)
+        : selection;
     }
   }
   if (
@@ -1704,10 +1722,9 @@ function legacyToModelSelectionByProvider(
 }
 
 export function deriveEffectiveComposerModelState(input: {
-  draft:
-    | Pick<ComposerThreadDraftState, "modelSelectionByProvider" | "activeProvider">
-    | null
-    | undefined;
+  draft: ComposerDraftModelState | null | undefined;
+  /** The destination's pin, null for Last used, undefined outside a ready new draft. */
+  newThreadDefault?: ModelSelection | null | undefined;
   providers: ReadonlyArray<ServerProvider>;
   selectedProvider: ProviderDriverKind;
   /**
@@ -1770,6 +1787,20 @@ export function deriveEffectiveComposerModelState(input: {
     modelSelectionByProviderToOptions(input.draft?.modelSelectionByProvider) ??
     providerSelectionsFromModelSelection(input.threadModelSelection) ??
     null;
+
+  // A phone can already be typing when the destination reports its models.
+  // Only fill an unchosen effort. Leave pinned settings and existing chats alone.
+  if (input.newThreadDefault !== undefined && selectedModel) {
+    const instanceId = input.selectedInstanceId ?? activeSelectionInstanceId;
+    const options = modelOptions?.[instanceId];
+    if (!input.draft?.effortPicked || !findReasoningSelection(options)) {
+      const selection = createModelSelection(instanceId, selectedModel, options);
+      const fresh = selectionForNewThread(selection, input.providers, input.newThreadDefault);
+      if (fresh !== selection) {
+        return { selectedModel, modelOptions: { ...modelOptions, [instanceId]: fresh.options } };
+      }
+    }
+  }
 
   return {
     selectedModel,
@@ -2704,6 +2735,7 @@ function normalizePersistedDraftsByThreadId(
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
             activeProvider,
             ...(draftCandidate.modelPicked === true ? { modelPicked: true } : {}),
+            ...(draftCandidate.effortPicked === true ? { effortPicked: true } : {}),
           }
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
@@ -2897,6 +2929,7 @@ function partializeComposerDraftStoreState(
             ),
             activeProvider: draft.activeProvider,
             ...(draft.modelPicked ? { modelPicked: true } : {}),
+            ...(draft.effortPicked ? { effortPicked: true } : {}),
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
@@ -3317,6 +3350,7 @@ function toHydratedThreadDraft(
     modelSelectionByProvider,
     activeProvider,
     ...(persistedDraft.modelPicked === true ? { modelPicked: true as const } : {}),
+    ...(persistedDraft.effortPicked === true ? { effortPicked: true as const } : {}),
     runtimeMode: persistedDraft.runtimeMode ?? null,
     interactionMode: persistedDraft.interactionMode ?? null,
   };
@@ -3765,14 +3799,16 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               return state;
             }
             const baseDraft = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const { effortPicked: _oldEffort, ...remainingDraft } = baseDraft;
             const nextDraft: ComposerThreadDraftState = {
-              ...baseDraft,
+              ...remainingDraft,
               modelSelectionByProvider: {
                 ...baseDraft.modelSelectionByProvider,
                 [normalized.instanceId]: normalized as ModelSelection,
               },
               activeProvider: normalized.instanceId,
               modelPicked: true,
+              ...(findReasoningSelection(normalized.options) ? { effortPicked: true } : {}),
             };
             const { room: _previous, ...restThread } = existingThread;
             const nextThread: DraftThreadState =
@@ -3891,12 +3927,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               // only be an earlier default, which must not outlive its setting
               // (its reasoning would come back with a later pick). Without
               // them, last used is laid over the draft as before.
-              const { modelPicked: _picked, ...unpicked } = base;
+              const { modelPicked: _picked, effortPicked: _effort, ...unpicked } = base;
               const start =
                 defaults === null
                   ? unpicked
                   : { ...unpicked, modelSelectionByProvider: {}, activeProvider: null };
-              nextDraft = withStickyModel(start, state) ?? start;
+              nextDraft = withStickyModel(start, state, defaults?.providers) ?? start;
               const selection = normalizeModelSelection(defaults?.modelSelection ?? null);
               if (selection) {
                 // Written whole: a default without reasoning means the model's
@@ -3929,6 +3965,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               !Equal.equals(base.modelSelectionByProvider, nextDraft.modelSelectionByProvider) ||
               base.activeProvider !== nextDraft.activeProvider ||
               base.modelPicked !== nextDraft.modelPicked ||
+              base.effortPicked !== nextDraft.effortPicked ||
               base.runtimeMode !== nextDraft.runtimeMode ||
               base.interactionMode !== nextDraft.interactionMode;
 
@@ -4156,18 +4193,30 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextActiveProvider = normalized?.instanceId ?? base.activeProvider;
             // Picking a model, even the one already there, makes it the user's.
             const picked = normalized !== null || base.modelPicked === true;
+            // A new draft can arrive with explicit options (for example from setup).
+            // On an existing chat, restoring a selection is not a new effort pick.
+            const keepEffort =
+              base.effortPicked &&
+              normalized?.instanceId === base.activeProvider &&
+              normalized?.model === composerDraftActiveModelSelection(base)?.model;
+            const effortPicked = normalized?.options
+              ? typeof threadRef === "string" && !!findReasoningSelection(normalized.options)
+              : !!keepEffort;
             if (
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               base.activeProvider === nextActiveProvider &&
+              (base.effortPicked === true) === effortPicked &&
               (base.modelPicked === true) === picked
             ) {
               return state;
             }
+            const { effortPicked: _priorEffort, ...rest } = base;
             const nextDraft: ComposerThreadDraftState = {
-              ...base,
+              ...rest,
               modelSelectionByProvider: nextMap,
               activeProvider: nextActiveProvider,
               ...(picked ? { modelPicked: true } : {}),
+              ...(effortPicked ? { effortPicked: true } : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -4284,7 +4333,14 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 : (base.activeProvider ?? instanceKey);
             }
 
+            const effortPicked = effortPickedAfterChange(
+              providerOpts,
+              options?.changedOptionId,
+              base.activeProvider === instanceKey && base.effortPicked,
+            );
             if (
+              base.modelPicked === true &&
+              (base.effortPicked === true) === effortPicked &&
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               Equal.equals(state.stickyModelSelectionByProvider, nextStickyMap) &&
               state.stickyActiveProvider === nextStickyActiveProvider
@@ -4292,11 +4348,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               return state;
             }
 
+            const { effortPicked: _priorEffort, ...rest } = base;
             const nextDraft: ComposerThreadDraftState = {
-              ...base,
+              ...rest,
               ...(options?.instanceId ? { activeProvider: instanceKey } : {}),
               modelSelectionByProvider: nextMap,
-              // Reasoning picked by the user: the model setup is theirs now.
+              ...(effortPicked ? { effortPicked: true } : {}),
               modelPicked: true,
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
@@ -5367,6 +5424,7 @@ export function useComposerDraftModelState(
         ? {
             activeProvider: draft.activeProvider,
             modelSelectionByProvider: draft.modelSelectionByProvider,
+            ...(draft.effortPicked ? { effortPicked: true as const } : {}),
           }
         : EMPTY_COMPOSER_DRAFT_MODEL_STATE;
     }),
@@ -5376,6 +5434,7 @@ export function useComposerDraftModelState(
 export function useEffectiveComposerModelState(input: {
   threadRef?: ComposerThreadTarget;
   draftId?: DraftId;
+  newThreadDefault?: ModelSelection | null | undefined;
   providers: ReadonlyArray<ServerProvider>;
   selectedProvider: ProviderDriverKind;
   /**
@@ -5393,6 +5452,7 @@ export function useEffectiveComposerModelState(input: {
     () =>
       deriveEffectiveComposerModelState({
         draft,
+        newThreadDefault: input.newThreadDefault,
         providers: input.providers,
         selectedProvider: input.selectedProvider,
         selectedInstanceId: input.selectedInstanceId,
@@ -5401,6 +5461,7 @@ export function useEffectiveComposerModelState(input: {
       }),
     [
       draft,
+      input.newThreadDefault,
       input.providers,
       input.settings,
       input.selectedInstanceId,

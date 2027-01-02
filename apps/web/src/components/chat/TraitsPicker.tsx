@@ -72,8 +72,14 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
     omitOptionIds,
   });
   const switchControls = getTraitSwitchControls(descriptors);
-  const updateDescriptors = (nextDescriptors: ReadonlyArray<ProviderOptionDescriptor>) => {
-    updateModelOptions(buildProviderOptionSelectionsFromDescriptors(nextDescriptors));
+  const updateDescriptors = (
+    nextDescriptors: ReadonlyArray<ProviderOptionDescriptor>,
+    changedOptionId: string,
+  ) => {
+    updateModelOptions(
+      buildProviderOptionSelectionsFromDescriptors(nextDescriptors),
+      changedOptionId,
+    );
   };
 
   const handleSelectChange = (
@@ -81,7 +87,10 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
     value: string,
   ) => {
     if (!value) return;
-    updateDescriptors(replaceDescriptorCurrentValue(descriptors, descriptor.id, value));
+    updateDescriptors(
+      replaceDescriptorCurrentValue(descriptors, descriptor.id, value),
+      descriptor.id,
+    );
   };
 
   if (!hasAnyControls) {
@@ -164,6 +173,7 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
                         control.descriptor.id,
                         control.nextValue(checked === true),
                       ),
+                      control.descriptor.id,
                     );
                   }}
                 >

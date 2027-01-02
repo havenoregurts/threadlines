@@ -22,6 +22,7 @@ import { failureNotice, toastManager } from "./components/ui/toast";
 import { readEnvironmentApi } from "./environmentApi";
 import { readEnvironmentDescriptor } from "./environments/runtime";
 import { newCommandId, newThreadId } from "./lib/utils";
+import { selectionForNewThread } from "./modelSelection";
 import {
   fallbackNewThreadModelSelection,
   lastUsedSelection,
@@ -248,10 +249,12 @@ export async function createLeadChat(
   // The same agent a new thread here would get, down to the composer's own
   // fallback when nothing is chosen, so the two never disagree. Not the
   // project's stored `defaultModelSelection`: new threads ignore that old pin.
-  const modelSelection =
-    (config === null ? null : resolveNewThreadDefaults(config).modelSelection) ??
-    lastUsedSelection() ??
-    fallbackNewThreadModelSelection(config);
+  const pin = config === null ? null : resolveNewThreadDefaults(config).modelSelection;
+  const modelSelection = selectionForNewThread(
+    pin ?? lastUsedSelection() ?? fallbackNewThreadModelSelection(config),
+    config?.providers ?? [],
+    pin,
+  );
   const threadId = newThreadId();
   try {
     await api.orchestration.dispatchCommand({

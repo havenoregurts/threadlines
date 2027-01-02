@@ -52,6 +52,7 @@ import {
   TurnId,
 } from "@threadlines/contracts";
 import { placeMarkdownLink } from "@threadlines/shared/appPlaces";
+import { findReasoningSelection } from "@threadlines/shared/model";
 import { areFilesystemPathsEqual } from "@threadlines/shared/path";
 import { saferRuntimeMode } from "@threadlines/shared/runtimeMode";
 import {
@@ -325,8 +326,8 @@ const shownModel = (selection: ModelSelection) => ({
 });
 
 /**
- * Whose reasoning a child (or a scheduled task's runs) follows when the call
- * names none, in order: the asking agent, the room's other agents still in
+ * Fallbacks when neither the call nor the destination supplies an effort
+ * (also used by schedules): the asking agent, the room's other agents still in
  * it, the user's default for new threads (settleChildReasoning).
  */
 export const reasoningSources = (
@@ -363,7 +364,8 @@ const remoteModelReasoning = (
   for (const provider of providers) {
     if (provider.driver !== agent.driver) continue;
     const here = providerModelReasoning(provider, model);
-    if (here !== undefined) return here;
+    // A local catalog can tell us the levels, never another computer's preference.
+    if (here !== undefined) return here && { option: here.option, levels: here.levels };
   }
   return undefined;
 };
@@ -503,6 +505,14 @@ interface StartSpec {
   readonly checkout: string | undefined;
   /** An access level the call asked for; the thread gets the safer of it and the caller's. */
   readonly access: RuntimeMode | undefined;
+}
+
+/** An explicit level or option wins. An inherited caller pick is not an explicit request. */
+function startReasoning(spec: StartSpec, setting: PeerModelReasoning | null | undefined) {
+  return (
+    spec.reasoning ??
+    (findReasoningSelection(spec.agent?.options) ? undefined : setting?.configuredDefault)
+  );
 }
 
 interface StartInput {
@@ -1132,12 +1142,8 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           }
           const interactionMode: ProviderInteractionMode = current.interactionMode;
           const callerModel = callerModelSelection(current, scope.participantId);
-          const sources = reasoningSources(
-            current,
-            scope.participantId,
-            providers,
-            yield* deps.userDefaultModel,
-          );
+          const userDefault = yield* deps.userDefaultModel;
+          const sources = reasoningSources(current, scope.participantId, providers, userDefault);
           const selections: ModelSelection[] = [];
           for (const spec of specs) {
             const selection = spec.agent ?? callerModel;
@@ -1156,17 +1162,18 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
                     : modelRefusal,
               } satisfies ThreadStartResult;
             }
-            // Your own model, unnamed, keeps your reasoning as it is.
-            if (spec.agent === undefined && spec.reasoning === undefined) {
+            const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
+            const setting = providerModelReasoning(provider, selection.model, userDefault);
+            const reasoning = startReasoning(spec, setting);
+            if (spec.agent === undefined && reasoning === undefined) {
               selections.push(selection);
               continue;
             }
-            const provider = providers.find((entry) => entry.instanceId === selection.instanceId);
             const settled = settleChildReasoning({
               selection,
-              reasoning: spec.reasoning,
+              reasoning,
               driver: provider?.driver,
-              setting: providerModelReasoning(provider, selection.model),
+              setting,
               sources,
               name: modelLabel(selection, providers),
             });
@@ -1486,8 +1493,7 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
           const callerDriver = providers.find(
             (provider) => provider.instanceId === callerModel.instanceId,
           )?.driver;
-          // Matched by kind of agent and model, so a model in this room
-          // runs there at the reasoning the user set for it here.
+          // Only fall back to this room's reasoning when the destination has no preference.
           const sources = reasoningSources(
             current,
             scope.participantId,
@@ -1507,11 +1513,12 @@ export function makeThreadToolHandlers(deps: ThreadToolDeps) {
               } satisfies ThreadStartResult;
             }
             const { selection, agent } = picked;
+            const setting = remoteModelReasoning(agent, selection.model, providers);
             const settled = settleChildReasoning({
               selection,
-              reasoning: spec.reasoning,
+              reasoning: startReasoning(spec, setting),
               driver: agent.driver,
-              setting: remoteModelReasoning(agent, selection.model, providers),
+              setting,
               sources,
               name: `${descriptor.label}'s ${agent.models.find((entry) => entry.model === selection.model)?.name ?? selection.model}`,
             });

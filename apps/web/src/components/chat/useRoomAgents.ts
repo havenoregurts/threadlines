@@ -100,6 +100,7 @@ export interface RoomAgents {
   readonly pickOptions: (
     id: ThreadParticipantId,
     options: ReadonlyArray<ProviderOptionSelection>,
+    changedOptionId: string,
   ) => void;
 }
 
@@ -409,10 +410,11 @@ export function useRoomAgents(input: {
   const pickOptions = (
     id: ThreadParticipantId,
     options: ReadonlyArray<ProviderOptionSelection>,
+    changedOptionId: string,
   ) => {
     if (!editable) return;
     if (draftTarget === null) {
-      pickRoomAgentOptions(threadRef, id, options);
+      pickRoomAgentOptions(threadRef, id, options, changedOptionId);
       return;
     }
     // A new thread's agents carry their options into the thread with them.

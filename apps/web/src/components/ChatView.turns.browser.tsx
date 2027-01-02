@@ -35,6 +35,7 @@ import { RETRY_PICKS_STORAGE_KEY } from "./chat/retryPicks";
 import {
   THREAD_ID,
   THREAD_REF,
+  configuredCodexModel,
   THREAD_KEY,
   NOW_ISO,
   fixture,
@@ -4648,11 +4649,19 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
     }
   });
 
-  it("uses the room planner's model when implementing a plan in a new thread", async () => {
+  const plannerChanges = [null, "reasoningEffort", "fastMode"];
+  it.each(plannerChanges)("starts the planner's thread with %s pending", async (pending) => {
     const codexParticipantId = ThreadParticipantId.make("4d5e6f70-1234-4abc-8def-1234567890ab");
     const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
     const codexInstanceId = ProviderInstanceId.make("codex");
-    const codexSelection = createModelSelection(codexInstanceId, "gpt-5.3-codex");
+    const codexSelection = createModelSelection(codexInstanceId, "gpt-5.3-codex", [
+      { id: "reasoningEffort", value: "medium" },
+    ]);
+    const speed = pending === "fastMode" ? [{ id: "fastMode", value: true }] : [];
+    const expectedOptions = [
+      { id: "reasoningEffort", value: pending === "reasoningEffort" ? "medium" : "ultra" },
+      ...speed,
+    ];
     const baseSnapshot = createSnapshotWithPlanFollowUpPrompt({
       modelSelection: { instanceId: claudeInstanceId, model: "claude-opus-4-7" },
       planMarkdown: "# Room plan\n\n- Implement with Codex.",
@@ -4706,10 +4715,9 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
               models: [
                 ...codexProvider.models,
                 {
+                  ...configuredCodexModel,
                   slug: "gpt-5.3-codex",
                   name: "GPT-5.3 Codex",
-                  isCustom: false,
-                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
                 },
               ],
             },
@@ -4770,7 +4778,18 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         };
       }>;
 
+    const { agentOptions } = useRoomRecipientStore.getState();
     try {
+      if (pending) {
+        useRoomRecipientStore
+          .getState()
+          .setAgentOptions(
+            THREAD_REF,
+            codexParticipantId,
+            [{ id: "reasoningEffort", value: "medium" }, ...speed],
+            pending,
+          );
+      }
       await waitForButtonByText("Implement");
       const actionsTrigger = await waitForElement(
         () =>
@@ -4800,10 +4819,12 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
       expect(command.modelSelection).toMatchObject({
         instanceId: "codex",
         model: "gpt-5.3-codex",
+        options: expectedOptions,
       });
       expect(command.bootstrap?.createThread?.modelSelection).toMatchObject({
         instanceId: "codex",
         model: "gpt-5.3-codex",
+        options: expectedOptions,
       });
       // Default room agents are numbered past the new thread's primary planner model.
       expect(command.bootstrap?.createThread?.participants).toMatchObject([
@@ -4813,6 +4834,7 @@ describe("ChatView (full app): plans, questions and turn controls", () => {
         },
       ]);
     } finally {
+      useRoomRecipientStore.setState({ agentOptions });
       await mounted.cleanup();
     }
   });

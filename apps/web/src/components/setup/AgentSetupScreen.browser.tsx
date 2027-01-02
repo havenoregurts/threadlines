@@ -821,6 +821,49 @@ describe("AgentSetupScreen", () => {
     await expect.element(modelPicker()).toHaveTextContent("second model·Medium");
   });
 
+  it("uses the Codex login's effort when switching away from a model pinned to Medium", async () => {
+    stubServer();
+    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+    const capabilities = createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning",
+          type: "select",
+          options: [
+            { id: "medium", label: "Medium", isDefault: true },
+            { id: "ultra", label: "Ultra" },
+          ],
+        },
+      ],
+    });
+    const models = ["first", "second"].map((slug) => ({
+      slug,
+      name: `${slug} model`,
+      isCustom: false,
+      configuredReasoningEffort: "ultra",
+      capabilities,
+    }));
+    const config = serverConfig([provider("codex", { models })]);
+    const pin = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "first",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    };
+    setServerConfigSnapshot({
+      ...config,
+      settings: { ...config.settings, newThreadModelSelection: pin },
+    });
+    mounted = await renderSetup().mounted;
+    await expect.element(modelPicker()).toHaveTextContent("first model·Medium");
+
+    await modelPicker().click();
+    await page.getByRole("option", { name: "second model" }).click();
+
+    await expect.element(modelPicker()).toHaveAccessibleName(/second model.*Ultra/);
+    expect(lastUsedSelection()?.options).toEqual([{ id: "reasoningEffort", value: "ultra" }]);
+  });
+
   describe("while the project is being made", () => {
     const computer = (newThreadRuntimeMode: RuntimeMode, acknowledged = true) => {
       const config = serverConfig([

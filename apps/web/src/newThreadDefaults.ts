@@ -425,6 +425,7 @@ export async function applyNewThreadDefaultsToDraft(
   store.applyNewThreadDefaults(
     draftId,
     {
+      providers: config.providers,
       modelSelection: defaults.modelSelection,
       room,
     },

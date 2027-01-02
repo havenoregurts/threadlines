@@ -77,10 +77,11 @@ function clearDraftContent(
       const drop = new Set(dropIds);
       return items.filter((item) => !drop.has(item.id));
     };
-    const { pastedTexts, send: _send, submitted: _submitted, ...rest } = current;
+    const { pastedTexts, send: _send, submitted: _submitted, effortPicked, ...rest } = current;
     const promptStays = snapshot !== undefined && current.prompt !== snapshot.prompt;
     const nextDraft: ComposerThreadDraftState = {
       ...rest,
+      ...(snapshot && effortPicked ? { effortPicked } : {}),
       prompt: promptStays ? current.prompt : "",
       ...(promptStays && pastedTexts !== undefined ? { pastedTexts } : {}),
       attachments: removedAttIds ? current.attachments.filter((a) => !removedAttIds.has(a.id)) : [],

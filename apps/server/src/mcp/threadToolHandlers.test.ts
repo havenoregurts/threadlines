@@ -37,6 +37,7 @@ import { linkMessageId, linkThreadId } from "../links/linkIds.ts";
 import { decideThreadActionReview } from "../orchestration/threadActionDecisions.ts";
 import { peerSenderSession, QUIET_NOTE_WITHHELD } from "../orchestration/peerMessageDecisions.ts";
 import { derivedUuid } from "../orchestration/childRequestIds.ts";
+import { listThreadAgents } from "../threads/threadOperations.ts";
 import {
   OrchestrationCommandInvariantError,
   OrchestrationCommandPreviouslyRejectedError,
@@ -624,6 +625,115 @@ describe("thread_start", () => {
 });
 
 describe("a thread's reasoning", () => {
+  // Each account offers the same two models at High unless the user pinned that exact pair.
+  const sol = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
+  const macSol = { ...sol, instanceId: ProviderInstanceId.make("mac-codex") };
+  const configured = (instanceId: string) => {
+    const model = { ...PROVIDERS[0]!.models[1]!, configuredReasoningEffort: "high" };
+    return provider(instanceId, "codex", {
+      models: [model, { ...model, slug: "gpt-6-astra" }],
+    });
+  };
+
+  it.effect.each([
+    { computer: undefined, agent: sol, expected: "low" },
+    { computer: "Mac mini", agent: macSol, expected: "xhigh" },
+  ])(
+    "uses the pin on $agent.instanceId only for that model and login",
+    ({ computer, agent, expected }) =>
+      Effect.gen(function* () {
+        const options = (value: string) => [{ id: "reasoningEffort", value }];
+        const { agents } = listThreadAgents([configured(macSol.instanceId), configured("other")], {
+          interactionMode: "default",
+          userDefault: { ...macSol, options: options("xhigh") },
+        });
+        const tools = yield* makeTools({
+          caller: makeThread({ modelSelection: { ...sol, options: options("medium") } }),
+          userDefault: { ...sol, options: options("low") },
+          providers: [configured(sol.instanceId), configured("other")],
+          links: fakeLinks({ describe: () => Effect.succeed({ ...MAC_DESCRIPTOR, agents }) }),
+        });
+        const request = { title: "Review", prompt: "Check it." };
+        const started = yield* tools.handlers.thread_start(mainCaller(), {
+          computer,
+          threads: [
+            request,
+            { ...request, agent: { ...agent, model: "gpt-6-astra" } },
+            { ...request, agent: { ...agent, instanceId: "other" } },
+            { ...request, agent: { ...agent, options: options("medium") } },
+            { ...request, agent: { ...agent, reasoning: "default" } },
+          ],
+        });
+        expect(started.threads?.map((child) => child.reasoning)).toEqual([
+          expected,
+          "high",
+          "high",
+          "medium",
+          undefined,
+        ]);
+      }),
+  );
+
+  it.effect("starts at the destination account's effort unless the call names one", () =>
+    Effect.gen(function* () {
+      const pick = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
+      const medium = [{ id: "reasoningEffort", value: "medium" }];
+      const tools = yield* makeTools({
+        caller: makeThread({ modelSelection: { ...pick, options: medium } }),
+        providers: [
+          provider("codex", "codex", {
+            models: [
+              {
+                slug: pick.model,
+                name: "Sol",
+                isCustom: false,
+                configuredReasoningEffort: "ultra",
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "reasoningEffort",
+                      label: "Reasoning",
+                      type: "select",
+                      options: [
+                        { id: "medium", label: "Medium" },
+                        { id: "ultra", label: "Ultra" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        ],
+        links: fakeLinks({ describe: () => Effect.succeed(solThere(["medium", "high"], "high")) }),
+      });
+      const request = { title: "Review", prompt: "Check it." };
+      const here = yield* tools.handlers.thread_start(mainCaller(), {
+        threads: [
+          request,
+          { ...request, agent: pick },
+          { ...request, agent: { ...pick, options: medium } },
+          { ...request, agent: { ...pick, reasoning: "default" } },
+        ],
+      });
+      expect(here.threads?.map((child) => child.reasoning)).toEqual([
+        "ultra",
+        "ultra",
+        "medium",
+        undefined,
+      ]);
+      const remote = { ...pick, instanceId: "mac-codex" };
+      const there = yield* tools.handlers.thread_start(mainCaller(), {
+        computer: "Mac mini",
+        threads: [
+          { ...request, agent: remote },
+          { ...request, agent: { ...remote, reasoning: "medium" } },
+        ],
+      });
+      expect(there.threads?.map((child) => child.reasoning)).toEqual(["high", "medium"]);
+    }),
+  );
+
   it.effect("sets a level the agent names, by id or picker name, or the provider's own", () =>
     Effect.gen(function* () {
       // The user's default for new threads is Sol at Extra High.
@@ -1493,7 +1603,7 @@ const SOL_ROOM = makeThread({
 });
 
 /** The Mac mini, its Codex also offering Sol at these reasoning levels. */
-const solThere = (levels: ReadonlyArray<string>): PeerDescriptor => {
+const solThere = (levels: ReadonlyArray<string>, configuredDefault?: string): PeerDescriptor => {
   const [claude, codex] = MAC_DESCRIPTOR.agents;
   return {
     ...MAC_DESCRIPTOR,
@@ -1508,6 +1618,7 @@ const solThere = (levels: ReadonlyArray<string>): PeerDescriptor => {
             name: "GPT-6.1 Sol",
             reasoningSetting: {
               option: "reasoningEffort",
+              ...(configuredDefault ? { configuredDefault } : {}),
               levels: levels.map((id) => ({ id, label: id })),
             },
           },

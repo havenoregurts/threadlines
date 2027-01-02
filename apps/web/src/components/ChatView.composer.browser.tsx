@@ -21,6 +21,7 @@ import {
   writeBrowserSavedEnvironmentSecret,
 } from "../clientPersistenceStorage";
 import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "../composerDraftStore";
+import { clearComposerContent } from "../composerDraftContent";
 import { saveComposerDraftAttachments } from "../composerDraftAttachmentSave";
 import { resetPrimaryEnvironmentDescriptorForTests } from "../environments/primary";
 import { readEnvironmentConnection } from "../environments/runtime";
@@ -33,6 +34,7 @@ import {
 } from "../lib/attachmentBlobStore";
 import { PROMPT_STASH_STORAGE_KEY, usePromptStashStore } from "../promptStashStore";
 import { useRoomRecipientStore } from "../rooms";
+import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { pictureDragProps } from "../lib/pictureDrag";
 import { updateClientSettingsAndPersist } from "../hooks/useSettings";
 import { isMacPlatform } from "../lib/utils";
@@ -46,6 +48,7 @@ import {
   THREAD_ID,
   PROJECT_ID,
   THREAD_REF,
+  configuredCodexModel,
   THREAD_KEY,
   NOW_ISO,
   fixture,
@@ -1473,7 +1476,7 @@ describe("ChatView (full app): composer", () => {
     arrayBufferSpy.mockRestore();
   });
 
-  it("edits a user prompt from a stopped stale turn while preserving attachments, skills and marks", async () => {
+  it("branches a stopped prompt at the account effort while preserving attachments, skills and marks", async () => {
     const comment = "> Please also delete the old table.";
     const originalText = `Original prompt for branching.\n${comment}`;
     const sourceMessageId = "msg-user-edit-and-branch" as MessageId;
@@ -1495,6 +1498,11 @@ describe("ChatView (full app): composer", () => {
         thread.id === THREAD_ID
           ? {
               ...thread,
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-6-astra",
+                options: [{ id: "reasoningEffort", value: "medium" }],
+              },
               latestTurn: {
                 turnId: staleTurnId,
                 state: "running",
@@ -1532,6 +1540,17 @@ describe("ChatView (full app): composer", () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot,
+      configureFixture: (next) => {
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [
+            {
+              ...next.serverConfig.providers[0]!,
+              models: [{ ...configuredCodexModel, configuredReasoningEffort: undefined }],
+            },
+          ],
+        };
+      },
       resolveRpc: (body) => {
         if (body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand) {
           return undefined;
@@ -1556,6 +1575,20 @@ describe("ChatView (full app): composer", () => {
             .join(", ")}`,
       );
       expect(sourceMessageRow.textContent).toContain("Original prompt for branching.");
+      // The old message has already been sent at Medium on this device.
+      useComposerDraftStore
+        .getState()
+        .setProviderModelOptions(
+          THREAD_REF,
+          ProviderDriverKind.make("codex"),
+          [{ id: "reasoningEffort", value: "medium" }],
+          {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: configuredCodexModel.slug,
+            persistSticky: true,
+          },
+        );
+      clearComposerContent(THREAD_REF);
       await page.elementLocator(sourceMessageRow).hover();
       const branchButton = await waitForElement(
         () =>
@@ -1569,6 +1602,13 @@ describe("ChatView (full app): composer", () => {
         .element(page.getByText("Edit this prompt in a new thread?", { exact: true }))
         .toBeInTheDocument();
 
+      // The phone opened the dialog before the host finished reading the login.
+      const config = getServerConfig()!;
+      setServerConfigSnapshot({
+        ...config,
+        providers: [{ ...config.providers[0]!, models: [configuredCodexModel] }],
+      });
+      await waitForLayout();
       const editTextarea = await waitForElement(
         () => document.querySelector<HTMLTextAreaElement>('[role="alertdialog"] textarea'),
         "Edit-and-branch prompt textarea did not render.",
@@ -1593,6 +1633,10 @@ describe("ChatView (full app): composer", () => {
         type: "thread.fork",
         sourceThreadId: THREAD_ID,
         sourceMessageId,
+        modelSelection: {
+          model: "gpt-6-astra",
+          options: [{ id: "reasoningEffort", value: "ultra" }],
+        },
         message: {
           role: "user",
           text: `Edited prompt for the branch.\n${comment}`,
@@ -2048,6 +2092,12 @@ describe("ChatView (full app): composer", () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
       snapshot,
+      configureFixture: (next) => {
+        next.serverConfig = {
+          ...next.serverConfig,
+          providers: [{ ...next.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+        };
+      },
       resolveRpc: (body) => {
         if (body._tag !== ORCHESTRATION_WS_METHODS.dispatchCommand) {
           return undefined;
@@ -2062,6 +2112,18 @@ describe("ChatView (full app): composer", () => {
     });
 
     try {
+      useComposerDraftStore
+        .getState()
+        .setProviderModelOptions(
+          THREAD_REF,
+          ProviderDriverKind.make("codex"),
+          [{ id: "reasoningEffort", value: "medium" }],
+          {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: configuredCodexModel.slug,
+            persistSticky: true,
+          },
+        );
       const sourceMessageRow = await waitForElement(
         () => document.querySelector<HTMLElement>(`[data-message-id="${sourceMessageId}"]`),
         "Attachment-only source message did not render.",
@@ -2103,6 +2165,10 @@ describe("ChatView (full app): composer", () => {
         type: "thread.fork",
         sourceThreadId: THREAD_ID,
         sourceMessageId,
+        modelSelection: {
+          model: configuredCodexModel.slug,
+          options: [{ id: "reasoningEffort", value: "medium" }],
+        },
         message: {
           role: "user",
           text: "",

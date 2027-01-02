@@ -40,11 +40,11 @@ export const ThreadAgentsResult = Schema.Struct({
   detail: Schema.optional(Schema.String),
   /** `ask`: the user approves each start; `auto`: threads start at once. */
   approval: Schema.optional(Schema.Literals(["ask", "auto"])),
-  /** What a thread runs on when `agent` is left out: your own model and reasoning. */
+  /** Your model and reasoning. The destination can have its own effort for new threads. */
   yours: Schema.optional(RoomAgentModel),
   /**
    * The other agents in this room, each with the reasoning the user set for
-   * it. A thread you start on one of their models runs at that reasoning.
+   * it. A thread can inherit this reasoning when the account has no preference.
    */
   room: Schema.optional(
     Schema.Array(Schema.Struct({ name: Schema.String, ...RoomAgentModel.fields })),
@@ -312,7 +312,10 @@ export const agentParameter = (listTool: string, unnamedReasoning: string) =>
     ),
   }).annotate({ description: `Model from ${listTool}.` });
 
-const AgentParameter = agentParameter("thread_agents", ROOM_REASONING);
+const AgentParameter = agentParameter(
+  "thread_agents",
+  `on configured accounts: matching pin or account effort, otherwise ${ROOM_REASONING}`,
+);
 
 export const readsThreads = <T extends Tool.Any>(tool: T): T =>
   tool

@@ -950,6 +950,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, ServerSettingsService.layerTest(), T
         }),
       );
 
+      it("uses the account's configured effort only on models that offer it", () => {
+        const model = {
+          id: "astra",
+          model: "astra",
+          displayName: "Astra",
+          description: "",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "medium", description: "Balanced" },
+            { reasoningEffort: "ultra", description: "Deep" },
+            { reasoningEffort: "persistent", description: "Persistent" },
+          ],
+        };
+        const [astra, small] = parseCodexModelListResponse(
+          {
+            data: [
+              model,
+              {
+                ...model,
+                model: "small",
+                supportedReasoningEfforts: model.supportedReasoningEfforts.slice(0, 1),
+              },
+            ],
+          },
+          "ultra",
+        );
+        assert.strictEqual(astra?.configuredReasoningEffort, "ultra");
+        assert.strictEqual(small?.configuredReasoningEffort, undefined);
+        assert.strictEqual(astra?.capabilities?.optionDescriptors?.[0]?.currentValue, "medium");
+        assert.ok(astra);
+        const gateway = withCodexConfigModel([astra], "unlisted");
+        assert.strictEqual(
+          gateway.find((entry) => entry.slug === "unlisted")?.configuredReasoningEffort,
+          undefined,
+        );
+      });
+
       it("maps Codex app-server model metadata into provider models", () => {
         const response: Parameters<typeof parseCodexModelListResponse>[0] = {
           data: [

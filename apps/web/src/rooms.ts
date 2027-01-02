@@ -45,6 +45,7 @@ import { create } from "zustand";
 import { shallow } from "zustand/vanilla/shallow";
 
 import { entryWithoutAccount, type ProviderInstanceEntry } from "./providerInstances";
+import { effortPickedAfterChange } from "./modelSelection";
 import { getProviderModelCapabilities } from "./providerModels";
 import type { ChatMessage, MessageAgentStamp } from "./types";
 
@@ -148,11 +149,20 @@ interface RoomRecipientState {
    * sent yet, by `roomAgentOptionsKey`. The next turn for that agent carries
    * them, and the server keeps them on the agent from then on.
    */
-  readonly agentOptions: Readonly<Record<string, ReadonlyArray<ProviderOptionSelection>>>;
+  readonly agentOptions: Readonly<
+    Record<
+      string,
+      {
+        readonly options: ReadonlyArray<ProviderOptionSelection>;
+        readonly effortPicked: boolean;
+      }
+    >
+  >;
   readonly setAgentOptions: (
     threadRef: ScopedThreadRef,
     participantId: ThreadParticipantId,
     options: ReadonlyArray<ProviderOptionSelection> | undefined,
+    changedOptionId?: string,
   ) => void;
   /**
    * "Send when done" picked for the message being written, by scoped thread
@@ -186,11 +196,17 @@ export const useRoomRecipientStore = create<RoomRecipientState>((set) => ({
       chosen: { ...state.chosen, [scopedThreadKey(threadRef)]: participantId },
     })),
   agentOptions: {},
-  setAgentOptions: (threadRef, participantId, options) =>
+  setAgentOptions: (threadRef, participantId, options, changedOptionId) =>
     set((state) => {
       const key = roomAgentOptionsKey(threadRef, participantId);
-      const { [key]: _previous, ...rest } = state.agentOptions;
-      return { agentOptions: options === undefined ? rest : { ...rest, [key]: options } };
+      const { [key]: previous, ...rest } = state.agentOptions;
+      if (options === undefined) return { agentOptions: rest };
+      const effortPicked = effortPickedAfterChange(
+        options,
+        changedOptionId,
+        previous?.effortPicked,
+      );
+      return { agentOptions: { ...rest, [key]: { options, effortPicked } } };
     }),
   waitChosen: {},
   chooseWait: (threadRef, turnId, wait) =>
@@ -227,7 +243,8 @@ export function roomAgentModelSelection(
 ): ModelSelection {
   const options =
     pendingOptions ??
-    useRoomRecipientStore.getState().agentOptions[roomAgentOptionsKey(threadRef, participant.id)];
+    useRoomRecipientStore.getState().agentOptions[roomAgentOptionsKey(threadRef, participant.id)]
+      ?.options;
   return options === undefined
     ? participant.modelSelection
     : { ...participant.modelSelection, options: [...options] };
@@ -240,7 +257,7 @@ export function useRoomAgentOptions(
   return useRoomRecipientStore((state) =>
     participantId === null
       ? undefined
-      : state.agentOptions[roomAgentOptionsKey(threadRef, participantId)],
+      : state.agentOptions[roomAgentOptionsKey(threadRef, participantId)]?.options,
   );
 }
 
@@ -757,6 +774,7 @@ export function resolveRoomSend(input: {
   readonly active: boolean;
   readonly recipient: OrchestrationThreadParticipant | null;
   readonly modelSelection: ModelSelection | null;
+  readonly effortPicked?: boolean;
 } {
   if (!input.enabled || !isRoom(input.thread)) {
     return { active: false, recipient: null, modelSelection: null };
@@ -767,10 +785,18 @@ export function resolveRoomSend(input: {
   });
   const recipient =
     (input.thread.participants ?? []).find((entry) => entry.id === chosenId) ?? null;
+  const pending = recipient
+    ? useRoomRecipientStore.getState().agentOptions[
+        roomAgentOptionsKey(input.threadRef, recipient.id)
+      ]
+    : undefined;
   return {
     active: true,
     recipient,
-    modelSelection: recipient ? roomAgentModelSelection(input.threadRef, recipient) : null,
+    modelSelection: recipient
+      ? roomAgentModelSelection(input.threadRef, recipient, pending?.options)
+      : null,
+    ...(recipient ? { effortPicked: pending?.effortPicked ?? false } : {}),
   };
 }
 
