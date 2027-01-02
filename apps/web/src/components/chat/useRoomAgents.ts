@@ -20,6 +20,7 @@ import type {
 } from "@threadlines/contracts";
 import { ROOM_AGENT_ROLE_MAX_LENGTH, ThreadParticipantId } from "@threadlines/contracts";
 import { scopedThreadKey } from "@threadlines/client-runtime";
+import { findReasoningSelection, isReasoningOptionId } from "@threadlines/shared/model";
 import { queuedUserMessagesFor } from "@threadlines/shared/queuedFollowUps";
 import {
   activeParticipants,
@@ -28,10 +29,17 @@ import {
 } from "@threadlines/shared/threadParticipants";
 import { useMemo } from "react";
 
-import { type DraftId, type DraftRoom, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  composerDraftActiveModelSelection,
+  type DraftId,
+  type DraftRoom,
+  useComposerDraftStore,
+} from "~/composerDraftStore";
 import { readEnvironmentApi } from "~/environmentApi";
 import { readConnectedComputerCapability } from "~/environments/computerCapabilities";
 import { newCommandId, randomUUID } from "~/lib/utils";
+import { withInheritedEffort } from "../../modelSelection";
+import { readComputerConfig } from "../../newThreadDefaults";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import {
   buildRoomAgentLabels,
@@ -246,6 +254,10 @@ export function useRoomAgents(input: {
         .map((taken) => taken.modelName),
     );
   const editable = !input.frozen && !draftPromoting;
+  const isCodex = (selection: ModelSelection) =>
+    instanceEntries.some(
+      (entry) => entry.instanceId === selection.instanceId && entry.driverKind === "codex",
+    );
 
   const writeDraftRoom = (next: (room: DraftRoom) => DraftRoom) => {
     if (draftTarget === null) return;
@@ -322,10 +334,22 @@ export function useRoomAgents(input: {
       const nextMainSelection = targetAgent.modelSelection;
       const nextMainRole = targetAgent.role;
       const oldMainRole = room.agentRole;
+      // The old main takes its deliberate pick or Settings pin with it. A
+      // displayed login default must still be free to change after the swap.
+      const draft = useComposerDraftStore.getState().getComposerDraft(draftTarget);
+      const current = composerDraftActiveModelSelection(draft);
+      const pin = readComputerConfig(threadRef.environmentId)?.settings.newThreadModelSelection;
+      const pinned =
+        pin?.instanceId === primaryModelSelection.instanceId &&
+        pin.model === primaryModelSelection.model &&
+        !!findReasoningSelection(pin.options);
+      const inherited = isCodex(primaryModelSelection) && !draft?.effortPicked && !pinned;
+      const oldMainSelection = inherited
+        ? withInheritedEffort(primaryModelSelection, current)
+        : primaryModelSelection;
       const taken: string[] = [roomModelName(nextMainSelection, instanceEntries, pickerName)];
       const nextAgents = room.agents.map((agent) => {
-        const nextSelection =
-          agent.id === targetAgent.id ? primaryModelSelection : agent.modelSelection;
+        const nextSelection = agent.id === targetAgent.id ? oldMainSelection : agent.modelSelection;
         const handle = nextRoomAgentName(
           roomModelName(nextSelection, instanceEntries, pickerName),
           taken,
@@ -337,7 +361,10 @@ export function useRoomAgents(input: {
         return {
           id: agent.id,
           handle,
-          modelSelection: primaryModelSelection,
+          modelSelection: oldMainSelection,
+          ...(inherited && findReasoningSelection(oldMainSelection.options)
+            ? { inheritedEffort: true as const }
+            : {}),
           ...(oldMainRole !== undefined ? { role: oldMainRole } : {}),
         };
       });
@@ -347,7 +374,12 @@ export function useRoomAgents(input: {
       };
       useComposerDraftStore
         .getState()
-        .setDraftMainModelAndRoom(draftTarget, nextMainSelection, nextRoom);
+        .setDraftMainModelAndRoom(
+          draftTarget,
+          nextMainSelection,
+          nextRoom,
+          targetAgent.inheritedEffort,
+        );
       if (recipient.id === row.id) {
         choose(null);
       }
@@ -401,9 +433,11 @@ export function useRoomAgents(input: {
     }
     writeDraftRoom((room) => ({
       ...room,
-      agents: room.agents.map((agent) =>
-        agent.id === row.id ? { ...agent, handle, modelSelection } : agent,
-      ),
+      agents: room.agents.map((agent) => {
+        if (agent.id !== row.id) return agent;
+        const { inheritedEffort: _previous, ...rest } = agent;
+        return { ...rest, handle, modelSelection };
+      }),
     }));
   };
 
@@ -417,14 +451,19 @@ export function useRoomAgents(input: {
       pickRoomAgentOptions(threadRef, id, options, changedOptionId);
       return;
     }
-    // A new thread's agents carry their options into the thread with them.
+    // Speed edits include the displayed effort. Only keep one already
+    // stored for this agent, so a late account preference can still apply.
     writeDraftRoom((room) => ({
       ...room,
-      agents: room.agents.map((agent) =>
-        agent.id === id
-          ? { ...agent, modelSelection: { ...agent.modelSelection, options: [...options] } }
-          : agent,
-      ),
+      agents: room.agents.map((agent) => {
+        if (agent.id !== id) return agent;
+        const next = { ...agent.modelSelection, options: [...options] };
+        if (isCodex(next) && !isReasoningOptionId(changedOptionId)) {
+          return { ...agent, modelSelection: withInheritedEffort(next, agent.modelSelection) };
+        }
+        const { inheritedEffort: _previous, ...rest } = agent;
+        return { ...rest, modelSelection: next };
+      }),
     }));
   };
 

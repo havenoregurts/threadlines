@@ -44,10 +44,10 @@ import {
   resetServerStateForTests,
   setServerConfigSnapshot,
 } from "../../rpc/serverState";
-import { clearComposerContent } from "../../composerDraftContent";
 import {
   composerDraftActiveModelSelection,
   DraftId,
+  flushDraftSend,
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { watchGitStatus } from "../../lib/gitStatusState";
@@ -215,11 +215,15 @@ describe("AgentSetupScreen", () => {
     forgetPickedFolders();
     resetPrimaryEnvironmentDescriptorForTests();
     useStore.setState({ activeEnvironmentId: null, environmentStateById: {} } as never);
+    // Setup creates real draft ids. Flush their removal before the next spec reloads storage.
     useComposerDraftStore.setState({
+      draftsByThreadKey: {},
+      draftThreadsByThreadKey: {},
+      logicalProjectDraftThreadKeyByLogicalProjectKey: {},
       stickyModelSelectionByProvider: {},
       stickyActiveProvider: null,
     });
-    clearComposerContent(DraftId.make("setup-first-message"));
+    flushDraftSend();
     resetServerStateForTests();
     __resetEnvironmentApiOverridesForTests();
     resetAppAtomRegistryForTests();
@@ -821,9 +825,10 @@ describe("AgentSetupScreen", () => {
     await expect.element(modelPicker()).toHaveTextContent("second model·Medium");
   });
 
-  it("uses the Codex login's effort when switching away from a model pinned to Medium", async () => {
-    stubServer();
-    showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
+  describe("the first message's Codex effort", () => {
+    const first = { instanceId: ProviderInstanceId.make("codex"), model: "first" };
+    const medium = { id: "reasoningEffort", value: "medium" };
+    const fast = { id: "fastMode", value: true };
     const capabilities = createModelCapabilities({
       optionDescriptors: [
         {
@@ -835,33 +840,144 @@ describe("AgentSetupScreen", () => {
             { id: "ultra", label: "Ultra" },
           ],
         },
+        { id: "fastMode", label: "Fast Mode", type: "boolean" },
       ],
     });
-    const models = ["first", "second"].map((slug) => ({
-      slug,
-      name: `${slug} model`,
-      isCustom: false,
-      configuredReasoningEffort: "ultra",
-      capabilities,
-    }));
-    const config = serverConfig([provider("codex", { models })]);
-    const pin = {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "first",
-      options: [{ id: "reasoningEffort", value: "medium" }],
-    };
-    setServerConfigSnapshot({
-      ...config,
-      settings: { ...config.settings, newThreadModelSelection: pin },
+
+    /** The same two models before and after the login reports a preference. */
+    function refresh(configured: boolean, pinned = false) {
+      const models = ["first", "second"].map((slug) => ({
+        slug,
+        name: `${slug} model`,
+        isCustom: false,
+        isDefault: slug === "first",
+        ...(configured ? { configuredReasoningEffort: "ultra" } : {}),
+        capabilities,
+      }));
+      const config = serverConfig([provider("codex", { models })]);
+      setServerConfigSnapshot({
+        ...config,
+        settings: {
+          ...config.settings,
+          newThreadModelSelection: pinned ? { ...first, options: [medium] } : null,
+        },
+      });
+    }
+
+    beforeEach(() => {
+      stubServer();
+      showProjects({ id: "shop", name: "Shop", cwd: "/repo/shop" });
     });
-    mounted = await renderSetup().mounted;
-    await expect.element(modelPicker()).toHaveTextContent("first model·Medium");
 
-    await modelPicker().click();
-    await page.getByRole("option", { name: "second model" }).click();
+    /** Wait for setup to hand the choice to the new thread after its defaults arrive. */
+    async function startDraft() {
+      await page.getByRole("button", { name: "Explain this project" }).click();
+      return vi.waitFor(() => {
+        const store = useComposerDraftStore.getState();
+        const session = store.getDraftSessionByProjectRef({
+          environmentId: ENVIRONMENT_ID,
+          projectId: ProjectId.make("shop"),
+        });
+        const draft = store.getComposerDraft(session!.draftId);
+        expect(draft?.modelPicked).toBe(true);
+        return draft;
+      });
+    }
 
-    await expect.element(modelPicker()).toHaveAccessibleName(/second model.*Ultra/);
-    expect(lastUsedSelection()?.options).toEqual([{ id: "reasoningEffort", value: "ultra" }]);
+    it("leaves a displayed Ultra unpicked when starting without a model edit", async () => {
+      refresh(true);
+      mounted = await renderSetup().mounted;
+      await expect.element(modelPicker()).toHaveAccessibleName(/first model.*Ultra/);
+
+      const draft = await startDraft();
+
+      expect(composerDraftActiveModelSelection(draft)).toEqual(first);
+      expect(draft?.effortPicked).toBeUndefined();
+    });
+
+    it.each([
+      { timing: "before", configured: true },
+      { timing: "after", configured: false },
+    ])(
+      "uses Ultra reported $timing switching away from a model pinned to Medium",
+      async ({ configured }) => {
+        refresh(configured, true);
+        mounted = await renderSetup().mounted;
+        await expect.element(modelPicker()).toHaveTextContent("first model·Medium");
+        await modelPicker().click();
+        await page.getByRole("option", { name: "second model" }).click();
+
+        refresh(true, true);
+
+        await expect.element(modelPicker()).toHaveAccessibleName(/second model.*Ultra/);
+        // Neither the first model's pin nor the second model's live default is a last-used pick.
+        expect(lastUsedSelection()).toEqual({ ...first, model: "second" });
+        const draft = await startDraft();
+        expect(composerDraftActiveModelSelection(draft)).toEqual({ ...first, model: "second" });
+        expect(draft?.effortPicked).toBeUndefined();
+      },
+    );
+
+    it.each([
+      { change: "arrives", configured: false, shown: /first model.*Ultra/ },
+      { change: "clears", configured: true, shown: /first model.*Medium/ },
+    ])(
+      "keeps Fast Mode and follows the login when its preference $change",
+      async ({ configured, shown }) => {
+        useComposerDraftStore.getState().setStickyModelSelection({ ...first, options: [medium] });
+        refresh(configured);
+        mounted = await renderSetup().mounted;
+        await modelPicker().click();
+        await page.getByRole("switch", { name: "Fast Mode" }).click();
+        await userEvent.keyboard("{Escape}");
+
+        refresh(!configured);
+
+        await expect.element(modelPicker()).toHaveAccessibleName(shown);
+        const draft = await startDraft();
+        expect(composerDraftActiveModelSelection(draft)).toEqual({
+          ...first,
+          options: [medium, fast],
+        });
+        expect(draft?.effortPicked).toBeUndefined();
+      },
+    );
+
+    it("carries a deliberate fallback to a second model on a login without a preference", async () => {
+      refresh(false);
+      mounted = await renderSetup().mounted;
+      await modelPicker().click();
+      await page.getByRole("button", { name: "Ultra", exact: true }).click();
+      await page.getByRole("option", { name: "second model" }).click();
+
+      const draft = await startDraft();
+
+      const expected = {
+        ...first,
+        model: "second",
+        options: [{ id: "reasoningEffort", value: "ultra" }],
+      };
+      expect(composerDraftActiveModelSelection(draft)).toEqual(expected);
+      expect(lastUsedSelection()).toEqual(expected);
+      expect(draft?.effortPicked).toBeUndefined();
+    });
+
+    it("keeps Medium explicitly picked over Ultra through a Fast Mode change", async () => {
+      refresh(true);
+      mounted = await renderSetup().mounted;
+      await modelPicker().click();
+      await page.getByRole("radio", { name: /Medium/ }).click();
+      await page.getByRole("switch", { name: "Fast Mode" }).click();
+      await userEvent.keyboard("{Escape}");
+
+      const draft = await startDraft();
+
+      expect(composerDraftActiveModelSelection(draft)).toEqual({
+        ...first,
+        options: [medium, fast],
+      });
+      expect(draft?.effortPicked).toBe(true);
+    });
   });
 
   describe("while the project is being made", () => {

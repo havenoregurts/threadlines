@@ -1,9 +1,10 @@
 import { scopedThreadKey } from "@threadlines/client-runtime";
-import type { ModelSelection, ScopedThreadRef } from "@threadlines/contracts";
+import type { CommandId, ModelSelection, ScopedThreadRef } from "@threadlines/contracts";
 import { findReasoningSelection, isReasoningOptionId } from "@threadlines/shared/model";
 import {
   collectDraftAttachmentBlobKeys,
   composerDraftHasUserContent,
+  createEmptyThreadDraft,
   removeDraftThreadReferences,
   deleteAttachmentBlobs,
   draftAttachmentBlobKey,
@@ -30,21 +31,41 @@ export interface StashableComposerSnapshot {
 }
 
 /** A late login can change the first send's effort after typing began. Carry it into follow-ups. */
-export function rememberFirstEffort(threadRef: ComposerThreadTarget, first: ModelSelection) {
+export function rememberFirstEffort(
+  threadRef: ComposerThreadTarget,
+  first: ModelSelection,
+  goalCommandId?: CommandId,
+) {
   const sent = findReasoningSelection(first.options);
   if (!sent) return;
   useComposerDraftStore.setState((state) => {
     const key = resolveComposerDraftKey(state, threadRef);
     if (!key) return state;
-    const current = state.draftsByThreadKey[key];
-    if (!current || (current.effortPicked && current.activeProvider === first.instanceId))
-      return state;
-    const stored = current.modelSelectionByProvider[first.instanceId];
+    // A slash goal clears its text before the first model has been saved.
+    const current =
+      state.draftsByThreadKey[key] ??
+      (goalCommandId && state.draftThreadsByThreadKey[key] ? createEmptyThreadDraft() : null);
+    if (!current) return state;
+    if (current.effortPicked && current.activeProvider === first.instanceId) {
+      // A goal creates the thread without a message in the draft send queue.
+      if (!goalCommandId) return state;
+      return {
+        draftsByThreadKey: {
+          ...state.draftsByThreadKey,
+          [key]: { ...current, effortSendId: goalCommandId },
+        },
+      };
+    }
+    // The first send may be the first selection on this device. Seed its
+    // options too, so a speed edit before promotion retains the sent level.
+    const existing = current.modelSelectionByProvider[first.instanceId];
     if (
-      stored?.model !== first.model ||
-      findReasoningSelection(stored.options)?.value === sent.value
+      existing &&
+      (existing.model !== first.model ||
+        findReasoningSelection(existing.options)?.value === sent.value)
     )
       return state;
+    const stored = existing ?? first;
     const options = [
       sent,
       ...(stored.options ?? []).filter((item) => !isReasoningOptionId(item.id)),
@@ -61,6 +82,18 @@ export function rememberFirstEffort(threadRef: ComposerThreadTarget, first: Mode
         },
       },
     };
+  });
+}
+
+/** A draft may have become a server thread or gained a new choice during goal setup. */
+export function acceptGoalEffort(threadRef: ScopedThreadRef, commandId: CommandId) {
+  useComposerDraftStore.setState((state) => {
+    const key = resolveComposerDraftKey(state, threadRef);
+    if (!key) return state;
+    const current = state.draftsByThreadKey[key];
+    if (current?.effortSendId !== commandId) return state;
+    const { effortPicked: _pick, effortSendId: _send, ...draft } = current;
+    return { draftsByThreadKey: { ...state.draftsByThreadKey, [key]: draft } };
   });
 }
 
@@ -114,16 +147,28 @@ function clearDraftContent(
       const drop = new Set(dropIds);
       return items.filter((item) => !drop.has(item.id));
     };
-    const { pastedTexts, send: _send, submitted: _submitted, effortPicked, ...rest } = current;
+    const {
+      pastedTexts,
+      send: _send,
+      submitted: _submitted,
+      effortPicked,
+      effortSendId,
+      ...rest
+    } = current;
     const promptStays = snapshot !== undefined && current.prompt !== snapshot.prompt;
     // Local commands and pending sends can empty the box before the chat exists.
     // A previously restored message confirmed delivered no longer owns a pending pick.
+    const restored = unchangedDraftSend(current);
     const keepPick =
-      snapshot ||
-      (state.draftThreadsByThreadKey[threadKey] && (options.send || !unchangedDraftSend(current)));
+      effortPicked &&
+      (snapshot ||
+        (state.draftThreadsByThreadKey[threadKey] && (options.send || !restored)) ||
+        (restored && !options.send && restored.commandId !== effortSendId));
+    const pending = options.send?.commandId ?? effortSendId;
     const nextDraft: ComposerThreadDraftState = {
       ...rest,
-      ...(keepPick && effortPicked ? { effortPicked } : {}),
+      ...(keepPick ? { effortPicked: true } : {}),
+      ...(keepPick && pending ? { effortSendId: pending } : {}),
       prompt: promptStays ? current.prompt : "",
       ...(promptStays && pastedTexts !== undefined ? { pastedTexts } : {}),
       attachments: removedAttIds ? current.attachments.filter((a) => !removedAttIds.has(a.id)) : [],
@@ -166,6 +211,7 @@ function clearDraftContent(
     if (options.send) {
       nextDraftsByThreadKey[sendingKey(options.send)] = {
         ...current,
+        ...(effortPicked ? { effortSendId: options.send.commandId } : {}),
         send: options.send,
         submitted: submittedContent(current),
       };
@@ -191,7 +237,7 @@ export function finalizePromotedDraftThreadByRef(threadRef: ScopedThreadRef): vo
     if (!promotedTo || scopedThreadKey(promotedTo) !== threadKey) continue;
     useComposerDraftStore.setState((state) => {
       const { [draftId]: content, ...rest } = state.draftsByThreadKey;
-      if (!content || !composerDraftHasUserContent(content)) {
+      if (!content || (!composerDraftHasUserContent(content) && !content.effortPicked)) {
         return removeDraftThreadReferences(state, draftId);
       }
       rest[threadKey] = content;

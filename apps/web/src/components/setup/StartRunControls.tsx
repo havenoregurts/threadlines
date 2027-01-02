@@ -22,7 +22,8 @@ export interface StartRun {
   readonly agents: ReadonlyArray<ProviderInstanceEntry>;
   readonly agent: ProviderInstanceEntry;
   readonly modelSelection: ModelSelection;
-  readonly onModelSelectionChange: (selection: ModelSelection) => void;
+  /** A model row has no changed option. A trait edit includes the whole visible list. */
+  readonly onModelSelectionChange: (selection: ModelSelection, changedOptionId?: string) => void;
   readonly runtimeMode: RuntimeMode;
   readonly onRuntimeModeChange: (mode: RuntimeMode) => void;
 }
@@ -49,9 +50,10 @@ export function StartRunControls({
     models: agent.models,
     model: modelSelection.model,
     modelOptions: modelSelection.options,
-    onModelOptionsChange: (options) =>
+    onModelOptionsChange: (options, changedOptionId) =>
       onModelSelectionChange(
         createModelSelection(modelSelection.instanceId, modelSelection.model, options),
+        changedOptionId,
       ),
   };
   const traits = shouldRenderTraitsControls(traitsTarget) ? traitsTarget : null;
@@ -84,7 +86,7 @@ export function StartRunControls({
         settings={
           <ModelPickerSettings traits={traits} mode={null} access={isPhone ? access : null} />
         }
-        // Another model of the same agent keeps the effort, as in the chat.
+        // Carry the agent's options. Setup resolves effort for the destination model.
         onInstanceModelChange={(instanceId, model) =>
           onModelSelectionChange(
             createModelSelection(

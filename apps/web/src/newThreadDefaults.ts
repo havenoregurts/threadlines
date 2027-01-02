@@ -111,18 +111,19 @@ export function resolveNewThreadDefaults(config: ComputerConfig): {
   };
 }
 
-/**
- * The default agents as a new thread's participants: fresh ids, and names
- * numbered past the thread's own agent and each other, as adding them in the
- * model picker would.
- */
-export function buildNewThreadParticipants(input: {
+/** The default agents and models used to assign their names in a new room. */
+interface NewThreadParticipantsInput {
   readonly agents: ReadonlyArray<NewThreadRoomAgent>;
   /** The thread's own agent's model, when known. */
   readonly primaryModelSelection: ModelSelection | null;
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly newId?: () => ThreadParticipantId;
-}): ReadonlyArray<ThreadCreateParticipant> {
+}
+
+/** Give the draft ids and numbered names, keeping only the agents' saved options. */
+function buildDraftParticipants(
+  input: NewThreadParticipantsInput,
+): ReadonlyArray<ThreadCreateParticipant> {
   const newId = input.newId ?? (() => ThreadParticipantId.make(randomUUID()));
   const modelName = (selection: ModelSelection) =>
     roomModelName(selection, input.instanceEntries, (model, entry) =>
@@ -130,18 +131,41 @@ export function buildNewThreadParticipants(input: {
     );
   const taken =
     input.primaryModelSelection === null ? [] : [modelName(input.primaryModelSelection)];
-  const providers = input.instanceEntries.map((entry) => entry.snapshot);
   return input.agents.map((agent) => {
     const handle = nextRoomAgentName(modelName(agent.modelSelection), taken);
     taken.push(handle);
     return {
       id: newId(),
       handle,
-      // Each room agent has its own pin, even when it shares the main agent's login and model.
-      modelSelection: selectionForNewThread(agent.modelSelection, providers, agent.modelSelection),
+      modelSelection: agent.modelSelection,
       ...(agent.role !== undefined ? { role: agent.role } : {}),
     };
   });
+}
+
+/** Resolve each participant's own pin against its login for display and thread creation. */
+export function resolveNewThreadParticipants(
+  participants: DraftRoom["agents"],
+  providers: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<ThreadCreateParticipant> {
+  return participants.map(({ inheritedEffort, ...agent }) => ({
+    ...agent,
+    modelSelection: selectionForNewThread(
+      agent.modelSelection,
+      providers,
+      inheritedEffort ? null : agent.modelSelection,
+    ),
+  }));
+}
+
+/** Starts that skip the draft, such as implementing a plan, need the login defaults now. */
+export function buildNewThreadParticipants(
+  input: NewThreadParticipantsInput,
+): ReadonlyArray<ThreadCreateParticipant> {
+  return resolveNewThreadParticipants(
+    buildDraftParticipants(input),
+    input.instanceEntries.map((entry) => entry.snapshot),
+  );
 }
 
 /**
@@ -416,7 +440,7 @@ export async function applyNewThreadDefaultsToDraft(
       ? draftActiveSelection(draftId)
       : (defaults.modelSelection ?? lastUsedSelection());
     room = {
-      agents: buildNewThreadParticipants({
+      agents: buildDraftParticipants({
         agents: defaults.roomAgents,
         primaryModelSelection,
         instanceEntries: deriveDisplayProviderInstanceEntries(config.providers),
@@ -427,7 +451,6 @@ export async function applyNewThreadDefaultsToDraft(
   store.applyNewThreadDefaults(
     draftId,
     {
-      providers: config.providers,
       modelSelection: defaults.modelSelection,
       room,
     },

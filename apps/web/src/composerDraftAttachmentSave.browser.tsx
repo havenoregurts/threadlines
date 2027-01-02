@@ -1,5 +1,12 @@
 import { scopedThreadKey, scopeThreadRef } from "@threadlines/client-runtime";
-import { CommandId, EnvironmentId, MessageId, ThreadId } from "@threadlines/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@threadlines/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { runPromptStashStartupMaintenance } from "./lib/attachmentBlobMaintenance";
@@ -9,6 +16,8 @@ import { saveComposerDraftAttachments } from "./composerDraftAttachmentSave";
 import { clearComposerContent } from "./composerDraftContent";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
+  adoptStoredComposerDrafts,
+  flushDraftSend,
   type ComposerAttachment,
   unchangedDraftSend,
   ensureDraftAttachmentsHydrated,
@@ -512,6 +521,94 @@ describe("drafts kept across tabs and reloads", () => {
   function tellOfSave() {
     window.dispatchEvent(new StorageEvent("storage", { key: COMPOSER_DRAFT_STORAGE_KEY }));
   }
+
+  it.each([
+    { edit: "effort", picked: true, model: "first", effort: "high" },
+    { edit: "model", picked: false, model: "second", effort: "medium" },
+  ])(
+    "keeps the winning $edit and its effort choice together across tabs",
+    ({ picked, model, effort }) => {
+      const store = useComposerDraftStore.getState();
+      const instanceId = ProviderInstanceId.make("codex");
+      const selection = (model: string, value: string) => ({
+        instanceId,
+        model,
+        options: [{ id: "reasoningEffort", value }],
+      });
+      const write = (value: string, changedOptionId: string) =>
+        store.setProviderModelOptions(
+          threadRef,
+          ProviderDriverKind.make("codex"),
+          selection("first", value).options,
+          { instanceId, model: "first", changedOptionId },
+        );
+      write("medium", picked ? "reasoningEffort" : "fastMode");
+      flushDraftSend();
+      const edit = picked
+        ? () => write("high", "reasoningEffort")
+        : () => store.setModelSelection(threadRef, { instanceId, model });
+      edit();
+      writeFromAnotherTab((drafts) => {
+        Object.assign(drafts[threadKey]!, {
+          modelSelectionByProvider: {
+            codex: picked ? selection("second", "medium") : selection("first", "high"),
+          },
+          effortPicked: !picked,
+        });
+      });
+
+      adoptStoredComposerDrafts();
+
+      expect(storedDrafts()[threadKey]).toMatchObject({
+        modelSelectionByProvider: { codex: selection(model, effort) },
+        effortPicked: picked,
+      });
+    },
+  );
+
+  const medium = { id: "reasoningEffort", value: "medium" };
+  const high = { id: "reasoningEffort", value: "high" };
+  const fast = { id: "serviceTier", value: "fast" };
+  it.each([
+    { here: "serviceTier", mine: [medium, fast], other: [high], picked: true, initial: [medium] },
+    {
+      here: "reasoningEffort",
+      mine: [high],
+      other: [medium, fast],
+      picked: false,
+      initial: [medium],
+    },
+    { here: "serviceTier", mine: [fast], other: [high], picked: true, initial: null },
+  ])(
+    "keeps both tabs' edits when this tab changes $here from $initial",
+    ({ here, mine, other, picked, initial }) => {
+      const store = useComposerDraftStore.getState();
+      const model = { instanceId: ProviderInstanceId.make("codex"), model: "first" };
+      const driver = ProviderDriverKind.make("codex");
+      store.setPrompt(threadRef, "Review this chart");
+      store.applyNewThreadDefaults(threadRef, {
+        modelSelection: initial && { ...model, options: initial },
+        room: null,
+      });
+      flushDraftSend();
+      store.setProviderModelOptions(threadRef, driver, mine, { ...model, changedOptionId: here });
+      writeFromAnotherTab((drafts) => {
+        Object.assign(drafts[threadKey]!, {
+          activeProvider: model.instanceId,
+          modelPicked: true,
+          modelSelectionByProvider: { codex: { ...model, options: other } },
+          effortPicked: picked,
+        });
+      });
+
+      adoptStoredComposerDrafts();
+
+      expect(storedDrafts()[threadKey]).toMatchObject({
+        modelSelectionByProvider: { codex: { ...model, options: [high, fast] } },
+        effortPicked: true,
+      });
+    },
+  );
 
   it("keeps a draft another tab changed when this tab saves a different one", async () => {
     const store = useComposerDraftStore.getState();

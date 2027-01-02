@@ -1772,6 +1772,27 @@ describe("composerDraftStore new thread defaults", () => {
     messageId: MessageId.make("first"),
   };
 
+  it("retains an existing chat's deliberate effort when the same selection is restored", () => {
+    const store = useComposerDraftStore.getState();
+    const existing = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("existing"));
+    store.setProviderModelOptions(existing, CODEX_DRIVER, medium.options, {
+      ...medium,
+      changedOptionId: "reasoningEffort",
+    });
+
+    store.setModelSelection(existing, medium);
+
+    expect(store.getComposerDraft(existing)?.effortPicked).toBe(true);
+  });
+
+  it("recognizes a local draft opened through its scoped reference", () => {
+    const store = useComposerDraftStore.getState();
+
+    store.setModelSelection(ref, medium);
+
+    expect(composerDraft()?.effortPicked).toBe(true);
+  });
+
   // Before effortPicked, only a local session and modelPicked distinguished a possible pick.
   it.each([
     { name: "a local draft", draft: legacyDraft, session, expected: true },
@@ -1824,14 +1845,19 @@ describe("composerDraftStore new thread defaults", () => {
     expect(loaded.draftsByThreadKey[draftId]?.effortPicked).toBe(entry.expected);
   });
 
+  // Before the upgrade, the pending send and the next draft could have different efforts.
+  const recoveredPrompt = "First message\n\nExplain the chart";
   it.each([
-    { outcome: "accepted", prompt: legacyDraft.prompt, expected: undefined },
-    { outcome: "missing", prompt: "First message\n\nExplain the chart", expected: true },
-  ] as const)("keeps an old effort with its first message when $outcome", (entry) => {
+    { outcome: "accepted", effort: "medium", prompt: legacyDraft.prompt, expected: undefined },
+    { outcome: "missing", effort: "medium", prompt: recoveredPrompt, expected: true },
+    { outcome: "accepted", effort: "high", prompt: legacyDraft.prompt, expected: true },
+    { outcome: "missing", effort: "high", prompt: recoveredPrompt, expected: true },
+  ] as const)("restores a legacy $effort draft when its Medium send is $outcome", (entry) => {
     const { merge } = useComposerDraftStore.persist.getOptions();
+    const selection = modelSelection(CODEX_DRIVER, medium.model, { reasoningEffort: entry.effort });
     const saved = {
       draftsByThreadKey: {
-        [draftId]: legacyDraft,
+        [draftId]: { ...legacyDraft, modelSelectionByProvider: { [CODEX_INSTANCE]: selection } },
         [sendingKey(send)]: { ...legacyDraft, prompt: "First message" },
       },
       draftThreadsByThreadKey: { [draftId]: session },
@@ -1841,6 +1867,7 @@ describe("composerDraftStore new thread defaults", () => {
     finishDraftSend(send, entry.outcome);
 
     expect(composerDraft()?.prompt).toBe(entry.prompt);
+    expect(composerDraft()?.modelSelectionByProvider[CODEX_INSTANCE]).toEqual(selection);
     expect(composerDraft()?.effortPicked).toBe(entry.expected);
   });
 

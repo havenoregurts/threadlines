@@ -91,6 +91,8 @@ function useNewThreadState() {
         /** The agent and model somebody chose for this thread, in place of the
          *  ones new threads start with. */
         modelSelection?: ModelSelection;
+        /** Setup also supplies inherited options. Only an effort chosen in its picker pins it. */
+        effortPicked?: boolean;
         /** The access level somebody chose for this thread, in place of the one
          *  new threads start with. */
         runtimeMode?: RuntimeMode;
@@ -145,7 +147,7 @@ function useNewThreadState() {
             },
             { keepRuntimeMode: true, keepInteractionMode: true },
           );
-          setModelSelection(draftId, options.modelSelection);
+          setModelSelection(draftId, options.modelSelection, options);
         }
         if (sendsPrompt) requestNewThreadSend(draftId, initialPrompt);
       };

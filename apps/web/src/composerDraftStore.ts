@@ -35,6 +35,7 @@ import { DeepMutable } from "effect/Types";
 import {
   createModelSelection,
   findReasoningSelection,
+  isReasoningOptionId,
   normalizeModelSlug,
 } from "@threadlines/shared/model";
 import { pastesStillIn } from "@threadlines/shared/pastedText";
@@ -45,6 +46,7 @@ import {
   resolveAppModelSelection,
   resolveAppModelSelectionForInstance,
   selectionForNewThread,
+  withInheritedEffort,
 } from "./modelSelection";
 import {
   DEFAULT_INTERACTION_MODE,
@@ -215,6 +217,40 @@ function mergeChangedLists<T extends { readonly id: string }>(
   ];
 }
 
+/** Keep a concurrent speed edit and effort pick together when both tabs stayed on the same model. */
+function mergeDraftModel(
+  own: PersistedComposerThreadDraftState,
+  stored: PersistedComposerThreadDraftState,
+  before: PersistedComposerThreadDraftState,
+) {
+  const id = own.activeProvider;
+  if (!id || id !== stored.activeProvider) return own;
+  const mine = own.modelSelectionByProvider?.[id];
+  const theirs = stored.modelSelectionByProvider?.[id];
+  if (!mine || mine.model !== theirs?.model) return own;
+  const previous = before.modelSelectionByProvider?.[id];
+  const was = previous?.model === mine.model ? previous : undefined;
+
+  // A speed-only edit leaves ownership with the tab that chose or consumed the effort.
+  const pickedHere = was
+    ? !!own.effortPicked !== !!before.effortPicked ||
+      own.effortSendId !== before.effortSendId ||
+      !Equal.equals(findReasoningSelection(mine.options), findReasoningSelection(was.options))
+    : own.effortPicked || !stored.effortPicked;
+  const otherOptions = (selection: ModelSelection | undefined) =>
+    selection?.options?.filter((option) => !isReasoningOptionId(option.id)) ?? [];
+  const traits = Equal.equals(otherOptions(mine), otherOptions(was)) ? theirs : mine;
+  const choice = pickedHere ? own : stored;
+  const effort = pickedHere ? mine : theirs;
+  return {
+    ...choice,
+    modelSelectionByProvider: {
+      ...own.modelSelectionByProvider,
+      [id]: traits === effort ? traits : withInheritedEffort(traits, effort),
+    },
+  };
+}
+
 /**
  * One draft that another tab may have changed too. Only the parts this tab
  * changed since `before` replace what storage has, so a picture dropped on a
@@ -228,15 +264,32 @@ function mergeDraftWithStored(
   const fields = (draft: PersistedComposerThreadDraftState) => draft as Record<string, unknown>;
   const lists = (value: unknown) => (value ?? []) as ReadonlyArray<{ readonly id: string }>;
   const merged: Record<string, unknown> = { ...stored };
+  let modelChanged = false;
   for (const field of Object.keys({ ...before, ...own })) {
     const [mine, theirs, was] = [own, stored, before].map((draft) => fields(draft)[field]);
     if (JSON.stringify(mine) === JSON.stringify(was)) continue;
+    if (field === "modelSelectionByProvider" || field === "activeProvider") modelChanged = true;
     merged[field] = Array.isArray(mine ?? was)
       ? mergeChangedLists(lists(mine), lists(theirs), lists(was))
       : mine;
   }
-  // A legacy draft on disk lacks the flag even when it hasn't changed since hydration.
-  if (merged.modelPicked && merged.effortPicked === undefined) {
+  // Model, provider and pick ownership are a single choice. Mixing tabs here
+  // can turn the winning model's fallback into a deliberate effort or vice versa.
+  const pickedHere =
+    own.effortPicked && (!before.effortPicked || (before.effortSendId && !own.effortSendId));
+  if (modelChanged || pickedHere) {
+    const choice = mergeDraftModel(own, stored, before);
+    merged.activeProvider = own.activeProvider;
+    merged.modelSelectionByProvider = choice.modelSelectionByProvider;
+    merged.modelPicked = own.modelPicked;
+    merged.effortPicked = choice.effortPicked;
+    merged.effortSendId = choice.effortSendId;
+  } else if (before.effortSendId && stored.effortSendId !== before.effortSendId) {
+    // The other tab replaced the pending pick before this tab received its acknowledgement.
+    merged.effortPicked = stored.effortPicked;
+    merged.effortSendId = stored.effortSendId;
+  } else if (merged.modelPicked && merged.effortPicked === undefined) {
+    // A legacy draft on disk lacks the flag even when it hasn't changed since hydration.
     merged.effortPicked = own.effortPicked;
   }
   // Marks of what the user did not write: one too many finds nothing in the
@@ -523,6 +576,7 @@ const DraftSend = Schema.Struct({
 });
 export type DraftSend = typeof DraftSend.Type;
 const isDraftSend = Schema.is(DraftSend);
+const isCommandId = Schema.is(CommandId);
 const decodeSendKey = Schema.decodeUnknownOption(Schema.fromJsonString(DraftSend));
 
 const PersistedComposerThreadDraftState = Schema.Struct({
@@ -552,6 +606,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   activeProvider: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
   modelPicked: Schema.optionalKey(Schema.Boolean),
   effortPicked: Schema.optionalKey(Schema.Boolean),
+  effortSendId: Schema.optionalKey(CommandId),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
 });
@@ -617,7 +672,13 @@ type LegacyPersistedComposerDraftStoreState = PersistedComposerDraftStoreState &
  * send creates the thread with all of it (thread.create participants).
  */
 const DraftRoomSchema = Schema.Struct({
-  agents: Schema.Array(ThreadCreateParticipant),
+  agents: Schema.Array(
+    Schema.Struct({
+      ...ThreadCreateParticipant.fields,
+      // A former main agent can bring its last-used effort along without pinning it.
+      inheritedEffort: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
   agentRole: Schema.optionalKey(RoomAgentRole),
 });
 export type DraftRoom = typeof DraftRoomSchema.Type;
@@ -625,7 +686,6 @@ const decodeDraftRoom = Schema.decodeUnknownOption(DraftRoomSchema);
 
 /** What a computer's settings say a new thread starts with, ready for a draft. */
 export interface NewThreadDraftDefaults {
-  readonly providers?: ReadonlyArray<ServerProvider>;
   /** Null: the model last picked on this device. */
   readonly modelSelection: ModelSelection | null;
   /** Null: no agents beside the thread's own. */
@@ -725,6 +785,8 @@ export interface ComposerThreadDraftState {
   modelPicked?: true;
   /** An effort chosen for the unsent message. Clicking a model alone doesn't set this. */
   effortPicked?: true;
+  /** Only this pending message may consume the current pick on acceptance. */
+  effortSendId?: CommandId;
   runtimeMode: RuntimeMode | null;
   interactionMode: ProviderInteractionMode | null;
 }
@@ -961,6 +1023,7 @@ interface ComposerDraftStoreState {
     threadRef: ComposerThreadTarget,
     modelSelection: ModelSelection,
     room: DraftRoom | null,
+    inheritedEffort?: boolean,
   ) => void;
   /** Marks a draft session as being promoted to a real server thread. */
   markDraftThreadPromoting: (threadRef: ComposerThreadTarget, promotedTo?: ScopedThreadRef) => void;
@@ -1000,6 +1063,7 @@ interface ComposerDraftStoreState {
   setModelSelection: (
     threadRef: ComposerThreadTarget,
     modelSelection: ModelSelection | null | undefined,
+    options?: { readonly effortPicked?: boolean },
   ) => void;
   /** Replace the model options for one or more providers in the draft. */
   setModelOptions: (
@@ -1201,7 +1265,8 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   interactionMode: null,
 });
 
-function createEmptyThreadDraft(): ComposerThreadDraftState {
+/** Fresh editable state, including when a goal already cleared the prompt. */
+export function createEmptyThreadDraft(): ComposerThreadDraftState {
   return {
     prompt: "",
     attachments: [],
@@ -1384,7 +1449,6 @@ function normalizeTranscriptHighlightContextsForThread(
 function withStickyModel(
   base: ComposerThreadDraftState,
   sticky: Pick<ComposerDraftStoreState, "stickyModelSelectionByProvider" | "stickyActiveProvider">,
-  providers?: ReadonlyArray<ServerProvider>,
 ): ComposerThreadDraftState | null {
   const stickyMap = sticky.stickyModelSelectionByProvider;
   if (Object.keys(stickyMap).length === 0 && sticky.stickyActiveProvider === null) {
@@ -1394,9 +1458,8 @@ function withStickyModel(
   for (const [provider, selection] of Object.entries(stickyMap)) {
     if (selection) {
       // The key comes from the instance-keyed sticky map.
-      nextMap[provider as ProviderInstanceId] = providers
-        ? selectionForNewThread(selection, providers)
-        : selection;
+      // Resolve login preferences at display and send time. A refresh can clear one.
+      nextMap[provider as ProviderInstanceId] = selection;
     }
   }
   if (
@@ -2597,7 +2660,7 @@ function normalizePersistedDraftsByThreadId(
 
   const nextDraftsByThreadKey: DeepMutable<PersistedComposerDraftStoreState["draftsByThreadKey"]> =
     {};
-  const pendingDraftIds = new Set<string>();
+  const pendingSelections = new Map<string, ModelSelection>();
   for (const [threadKeyOrId, draftValue] of Object.entries(
     rawDraftMap as Record<string, unknown>,
   )) {
@@ -2736,7 +2799,8 @@ function normalizePersistedDraftsByThreadId(
       : draftCandidate.send;
     const send = isDraftSend(savedSend) ? savedSend : undefined;
     const pendingDraftId = send && localDraftIdByThreadKey.get(send.threadKey);
-    if (pendingDraftId) pendingDraftIds.add(pendingDraftId);
+    const pending = activeProvider && modelSelectionByProvider[activeProvider];
+    if (pendingDraftId && pending) pendingSelections.set(pendingDraftId, pending);
     nextDraftsByThreadKey[normalizedThreadKey] = {
       ...(send ? { send } : {}),
       prompt,
@@ -2755,6 +2819,9 @@ function normalizePersistedDraftsByThreadId(
             ...(draftCandidate.effortPicked !== undefined
               ? { effortPicked: draftCandidate.effortPicked === true }
               : {}),
+            ...(draftCandidate.effortPicked && isCommandId(draftCandidate.effortSendId)
+              ? { effortSendId: draftCandidate.effortSendId }
+              : {}),
           }
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
@@ -2768,16 +2835,22 @@ function normalizePersistedDraftsByThreadId(
     if (!draft.modelPicked || draft.effortPicked !== undefined) continue;
     const session = draftThreadsByThreadKey[draftId];
     const pendingDraftId = draft.send && localDraftIdByThreadKey.get(draft.send.threadKey);
-    const unsent = draft.send
-      ? !!pendingDraftId && (draftId === pendingDraftId || draftId.startsWith("sending/"))
-      : !!session &&
-        !session.promotedTo &&
-        !parseScopedThreadKey(draftId) &&
-        !pendingDraftIds.has(draftId);
     const active = draft.activeProvider
       ? draft.modelSelectionByProvider?.[draft.activeProvider]
       : null;
-    draft.effortPicked = unsent && !!findReasoningSelection(active?.options);
+    const effort = findReasoningSelection(active?.options);
+    // A newer selection belongs to the composer even while the old message is pending.
+    const pending = pendingSelections.get(draftId);
+    const samePick =
+      pending &&
+      pending.instanceId === active?.instanceId &&
+      pending.model === active.model &&
+      findReasoningSelection(pending.options)?.value === effort?.value;
+    const unsent = draft.send
+      ? !!pendingDraftId && (draftId === pendingDraftId || draftId.startsWith("sending/"))
+      : !!session && !session.promotedTo && !parseScopedThreadKey(draftId) && !samePick;
+    draft.effortPicked = unsent && !!effort;
+    if (draft.effortPicked && draft.send) draft.effortSendId = draft.send.commandId;
   }
   return nextDraftsByThreadKey;
 }
@@ -2969,6 +3042,7 @@ function partializeComposerDraftStoreState(
             ...(draft.modelPicked || draft.effortPicked
               ? { effortPicked: draft.effortPicked === true }
               : {}),
+            ...(draft.effortSendId ? { effortSendId: draft.effortSendId } : {}),
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),
@@ -3390,6 +3464,7 @@ function toHydratedThreadDraft(
     activeProvider,
     ...(persistedDraft.modelPicked === true ? { modelPicked: true as const } : {}),
     ...(persistedDraft.effortPicked === true ? { effortPicked: true as const } : {}),
+    ...(persistedDraft.effortSendId ? { effortSendId: persistedDraft.effortSendId } : {}),
     runtimeMode: persistedDraft.runtimeMode ?? null,
     interactionMode: persistedDraft.interactionMode ?? null,
   };
@@ -3823,7 +3898,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             };
           });
         },
-        setDraftMainModelAndRoom: (threadRef, modelSelection, room) => {
+        setDraftMainModelAndRoom: (threadRef, modelSelection, room, inheritedEffort) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           if (!threadKey) {
             return;
@@ -3838,7 +3913,11 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               return state;
             }
             const baseDraft = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
-            const { effortPicked: _oldEffort, ...remainingDraft } = baseDraft;
+            const {
+              effortPicked: _oldEffort,
+              effortSendId: _oldSend,
+              ...remainingDraft
+            } = baseDraft;
             const nextDraft: ComposerThreadDraftState = {
               ...remainingDraft,
               modelSelectionByProvider: {
@@ -3847,7 +3926,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               },
               activeProvider: normalized.instanceId,
               modelPicked: true,
-              ...(findReasoningSelection(normalized.options) ? { effortPicked: true } : {}),
+              ...(!inheritedEffort && findReasoningSelection(normalized.options)
+                ? { effortPicked: true }
+                : {}),
             };
             const { room: _previous, ...restThread } = existingThread;
             const nextThread: DraftThreadState =
@@ -3966,12 +4047,17 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               // only be an earlier default, which must not outlive its setting
               // (its reasoning would come back with a later pick). Without
               // them, last used is laid over the draft as before.
-              const { modelPicked: _picked, effortPicked: _effort, ...unpicked } = base;
+              const {
+                modelPicked: _picked,
+                effortPicked: _effort,
+                effortSendId: _pending,
+                ...unpicked
+              } = base;
               const start =
                 defaults === null
                   ? unpicked
                   : { ...unpicked, modelSelectionByProvider: {}, activeProvider: null };
-              nextDraft = withStickyModel(start, state, defaults?.providers) ?? start;
+              nextDraft = withStickyModel(start, state) ?? start;
               const selection = normalizeModelSelection(defaults?.modelSelection ?? null);
               if (selection) {
                 // Written whole: a default without reasoning means the model's
@@ -4210,7 +4296,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
-        setModelSelection: (threadRef, modelSelection) => {
+        setModelSelection: (threadRef, modelSelection, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0) {
             return;
@@ -4234,28 +4320,38 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const picked = normalized !== null || base.modelPicked === true;
             // A new draft can arrive with explicit options (for example from setup).
             // On an existing chat, restoring a selection is not a new effort pick.
+            const session = state.draftThreadsByThreadKey[threadKey];
+            const previous = composerDraftActiveModelSelection(base);
+            const effort = findReasoningSelection(normalized?.options);
             const keepEffort =
-              base.effortPicked &&
-              normalized?.instanceId === base.activeProvider &&
-              normalized?.model === composerDraftActiveModelSelection(base)?.model;
-            const effortPicked = normalized?.options
-              ? typeof threadRef === "string" && !!findReasoningSelection(normalized.options)
-              : !!keepEffort;
+              !!base.effortPicked &&
+              !!previous &&
+              normalized?.instanceId === previous.instanceId &&
+              normalized.model === previous.model &&
+              (!normalized.options ||
+                (!!effort && effort.value === findReasoningSelection(previous.options)?.value));
+            const effortPicked =
+              options?.effortPicked ??
+              (keepEffort || (!!session && !session.promotedTo && !!effort));
+            const pending =
+              effortPicked && keepEffort && !options?.effortPicked ? base.effortSendId : undefined;
             if (
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               base.activeProvider === nextActiveProvider &&
+              base.effortSendId === pending &&
               (base.effortPicked === true) === effortPicked &&
               (base.modelPicked === true) === picked
             ) {
               return state;
             }
-            const { effortPicked: _priorEffort, ...rest } = base;
+            const { effortPicked: _priorEffort, effortSendId: _pending, ...rest } = base;
             const nextDraft: ComposerThreadDraftState = {
               ...rest,
               modelSelectionByProvider: nextMap,
               activeProvider: nextActiveProvider,
               ...(picked ? { modelPicked: true } : {}),
               ...(effortPicked ? { effortPicked: true } : {}),
+              ...(pending ? { effortSendId: pending } : {}),
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
             if (shouldRemoveDraft(nextDraft)) {
@@ -4327,9 +4423,6 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               : normalizeModelSlug(options?.model, normalizedProvider)) ??
             DEFAULT_MODEL_BY_PROVIDER[normalizedProvider] ??
             DEFAULT_MODEL;
-          const providerOpts =
-            nextProviderOptions && nextProviderOptions.length > 0 ? nextProviderOptions : undefined;
-
           set((state) => {
             const existing = state.draftsByThreadKey[threadKey];
             const base = existing ?? createEmptyThreadDraft();
@@ -4337,6 +4430,25 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             // Update the map entry for this provider
             const nextMap = { ...base.modelSelectionByProvider };
             const currentForProvider = nextMap[instanceKey];
+            const session = state.draftThreadsByThreadKey[threadKey];
+            const traitOnly =
+              options?.changedOptionId !== undefined &&
+              !isReasoningOptionId(options.changedOptionId);
+            // Never copy a displayed login preference over Last Used on a speed edit.
+            const inherit =
+              normalizedProvider === "codex" && session && !session.promotedTo && traitOnly;
+            const providerOpts = inherit
+              ? withInheritedEffort(
+                  createModelSelection(
+                    instanceKey,
+                    currentForProvider?.model ?? fallbackModel,
+                    nextProviderOptions,
+                  ),
+                  currentForProvider,
+                ).options
+              : nextProviderOptions?.length
+                ? nextProviderOptions
+                : undefined;
             if (providerOpts) {
               nextMap[instanceKey] = createModelSelection(
                 instanceKey,
@@ -4357,7 +4469,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextStickyMap[instanceKey] ??
                 base.modelSelectionByProvider[instanceKey] ??
                 createModelSelection(instanceKey, fallbackModel);
-              if (providerOpts) {
+              if (inherit) {
+                nextStickyMap[instanceKey] = withInheritedEffort(
+                  createModelSelection(instanceKey, stickyBase.model, nextProviderOptions),
+                  state.stickyModelSelectionByProvider[instanceKey],
+                );
+              } else if (providerOpts) {
                 nextStickyMap[instanceKey] = createModelSelection(
                   instanceKey,
                   stickyBase.model,
@@ -4377,8 +4494,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               options?.changedOptionId,
               base.activeProvider === instanceKey && base.effortPicked,
             );
+            const pending = traitOnly && effortPicked ? base.effortSendId : undefined;
             if (
               base.modelPicked === true &&
+              base.effortSendId === pending &&
               (base.effortPicked === true) === effortPicked &&
               Equal.equals(base.modelSelectionByProvider, nextMap) &&
               Equal.equals(state.stickyModelSelectionByProvider, nextStickyMap) &&
@@ -4387,12 +4506,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               return state;
             }
 
-            const { effortPicked: _priorEffort, ...rest } = base;
+            const { effortPicked: _priorEffort, effortSendId: _pending, ...rest } = base;
             const nextDraft: ComposerThreadDraftState = {
               ...rest,
               ...(options?.instanceId ? { activeProvider: instanceKey } : {}),
               modelSelectionByProvider: nextMap,
               ...(effortPicked ? { effortPicked: true } : {}),
+              ...(pending ? { effortSendId: pending } : {}),
               modelPicked: true,
             };
             const nextDraftsByThreadKey = { ...state.draftsByThreadKey };

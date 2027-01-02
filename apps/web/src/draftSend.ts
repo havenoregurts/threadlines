@@ -126,8 +126,10 @@ function reconcileEffort(
   saved: ComposerThreadDraftState,
   current: ComposerThreadDraftState,
   accepted: boolean,
-) {
+): ComposerThreadDraftState {
   if (!saved.effortPicked || !!current.effortPicked !== accepted) return current;
+  // Returning to the same level is a fresh pick, even if the values match.
+  if (accepted && current.effortSendId !== saved.send?.commandId) return current;
   const previous = composerDraftActiveModelSelection(saved);
   const active = composerDraftActiveModelSelection(current);
   const effort = findReasoningSelection(previous?.options);
@@ -140,8 +142,14 @@ function reconcileEffort(
     effort.value !== findReasoningSelection(active.options)?.value
   )
     return current;
-  const { effortPicked: _pick, ...rest } = current;
-  return accepted ? rest : { ...rest, effortPicked: true as const };
+  const { effortPicked: _pick, effortSendId: _pending, ...rest } = current;
+  return accepted
+    ? rest
+    : {
+        ...rest,
+        effortPicked: true as const,
+        ...(saved.send ? { effortSendId: saved.send.commandId } : {}),
+      };
 }
 
 function joinDrafts(older: ComposerThreadDraftState, newer: ComposerThreadDraftState) {
@@ -191,6 +199,17 @@ export function finishDraftSend(
         ...current.persistedDrawingContexts,
       ],
       ...(outcome === "missing" ? { send, submitted: submittedContent(current) } : {}),
+    };
+  } else if (current?.effortPicked && !composerDraftHasUserContent(current)) {
+    // The box can have a newer choice even if nobody has typed a follow-up yet.
+    const { effortSendId: _pending, ...message } = saved;
+    drafts[key] = {
+      ...message,
+      activeProvider: current.activeProvider,
+      modelSelectionByProvider: current.modelSelectionByProvider,
+      ...(current.modelPicked ? { modelPicked: true } : {}),
+      effortPicked: true,
+      ...(current.effortSendId ? { effortSendId: current.effortSendId } : {}),
     };
   } else {
     drafts[key] =

@@ -141,6 +141,67 @@ describe("interrupted sends", () => {
     expect(getDraft()?.effortPicked).toBeUndefined();
   });
 
+  it("keeps a newer choice when the original message returns to an empty box and arrives late", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    const high = [{ id: "reasoningEffort", value: "high" }];
+    store.setProviderModelOptions(draftId, ProviderDriverKind.make("codex"), high, {
+      changedOptionId: "reasoningEffort",
+    });
+    finishDraftSend(send, "missing");
+    expect(getDraft()).toMatchObject({
+      prompt: text,
+      modelSelectionByProvider: { codex: { options: high } },
+    });
+
+    finishDraftSend(send, "accepted");
+
+    expect(getDraft()).toMatchObject({
+      prompt: "",
+      effortPicked: true,
+      modelSelectionByProvider: { codex: { options: high } },
+    });
+  });
+
+  it("keeps the first manual model pick when an interrupted message returns to an empty box", () => {
+    const store = useComposerDraftStore.getState();
+    const draftId = DraftId.make("new-chat");
+    store.setProjectDraftThreadId(
+      scopeProjectRef(ref.environmentId, ProjectId.make("project")),
+      draftId,
+      { threadId: ref.threadId },
+    );
+    const send = interrupt();
+    store.setModelSelection(draftId, {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6-astra",
+      options: [{ id: "reasoningEffort", value: "high" }],
+    });
+
+    finishDraftSend(send, "missing");
+
+    expect(getDraft()).toMatchObject({ prompt: text, effortPicked: true, modelPicked: true });
+  });
+
+  it("consumes the original pick after a reload and a speed-only change", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    store.setProviderModelOptions(
+      draftId,
+      ProviderDriverKind.make("codex"),
+      [
+        { id: "reasoningEffort", value: "medium" },
+        { id: "serviceTier", value: "fast" },
+      ],
+      { changedOptionId: "serviceTier" },
+    );
+    const { merge, partialize } = useComposerDraftStore.persist.getOptions();
+    const saved = partialize!(useComposerDraftStore.getState());
+    useComposerDraftStore.setState(merge!(saved, useComposerDraftStore.getInitialState()));
+
+    finishDraftSend(send, "accepted");
+
+    expect(getDraft()?.effortPicked).toBeUndefined();
+  });
+
   it("uses a sent effort for the follow-up without treating it as a new fork pick", () => {
     const { store, draftId, send } = interruptFirstPick();
     store.setPrompt(draftId, "Next idea");

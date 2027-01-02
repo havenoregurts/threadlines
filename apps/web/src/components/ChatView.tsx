@@ -337,6 +337,8 @@ import {
   moveDraftToSetUpProject,
   canRunOnComputer,
   resolveNewThreadDefaults,
+  resolveNewThreadParticipants,
+  useComputerConfig,
 } from "../newThreadDefaults";
 import { useDraftFallbackInstanceId } from "./chat/useDraftFallbackInstanceId";
 import {
@@ -361,7 +363,11 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
-import { clearComposerContent, rememberFirstEffort } from "../composerDraftContent";
+import {
+  acceptGoalEffort,
+  clearComposerContent,
+  rememberFirstEffort,
+} from "../composerDraftContent";
 import {
   type ComposerAttachment,
   composerAttachmentFromFile,
@@ -1671,12 +1677,26 @@ export default function ChatView(props: ChatViewProps) {
     draftId,
     draftThread?.environmentId ?? null,
   );
+  // Use the same live choices for the picker, the addressed turn and every
+  // participant in the creation request. Drafts keep pins and last-used fallbacks.
+  const savedRoom = draftThread?.room;
+  const draftProviders = useComputerConfig(draftThread?.environmentId ?? environmentId)?.providers;
+  const draftRoom = useMemo(
+    () =>
+      savedRoom
+        ? {
+            ...savedRoom,
+            agents: resolveNewThreadParticipants(savedRoom.agents, draftProviders ?? []),
+          }
+        : savedRoom,
+    [savedRoom, draftProviders],
+  );
   const localDraftThread = useMemo(
     () =>
       draftThread
         ? buildLocalDraftThread(
             threadId,
-            draftThread,
+            draftRoom ? { ...draftThread, room: draftRoom } : draftThread,
             // What its first message went out with, else the model picked in
             // its composer. Deliberately not the project's persisted
             // `defaultModelSelection`: nothing writes that field anymore, so
@@ -1693,6 +1713,7 @@ export default function ChatView(props: ChatViewProps) {
         : undefined,
     [
       composerActiveModelSelection,
+      draftRoom,
       draftThread,
       fallbackInstanceId,
       localDraftError,
@@ -2212,20 +2233,18 @@ export default function ChatView(props: ChatViewProps) {
   // Rooms follows the computer the thread lives on.
   const roomsEnabled = roomsEnabledFor(serverConfig?.settings);
   // Agents added before the first message: the thread is created with them.
-  const draftRoom = draftThread?.room;
-  const computerProviders = serverConfig?.providers;
   const draftRoomCreateFields = useMemo(() => {
     if (!roomsEnabled || !draftRoom) return {};
     // An agent whose provider is gone or turned off would join for good and
     // never answer: it is left out.
     const agents = draftRoom.agents.filter((agent) =>
-      canRunOnComputer(computerProviders ?? [], agent.modelSelection.instanceId),
+      canRunOnComputer(draftProviders ?? [], agent.modelSelection.instanceId),
     );
     return {
       ...(agents.length > 0 ? { participants: agents } : {}),
       ...(draftRoom.agentRole !== undefined ? { agentRole: draftRoom.agentRole } : {}),
     };
-  }, [computerProviders, draftRoom, roomsEnabled]);
+  }, [draftProviders, draftRoom, roomsEnabled]);
   const versionMismatch = useMemo(
     () => resolveServerConfigVersionMismatch(serverConfig),
     [serverConfig],
@@ -8373,7 +8392,7 @@ export default function ChatView(props: ChatViewProps) {
       const goalModelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
       if (!isServerThread && input.objective !== undefined) {
-        rememberFirstEffort(composerDraftTarget, goalModelSelection);
+        rememberFirstEffort(composerDraftTarget, goalModelSelection, goalCommandId);
       }
       const handoff = pickedHandoff.current;
       const optimisticObjective = input.objective ?? currentGoal?.objective;
@@ -8523,6 +8542,7 @@ export default function ChatView(props: ChatViewProps) {
           ...(bootstrap !== undefined ? { bootstrap } : {}),
           createdAt: new Date().toISOString(),
         });
+        if (createThread) acceptGoalEffort(scopeThreadRef(environmentId, threadId), goalCommandId);
         if (
           savesModelPick &&
           pickedHandoff.current === handoff &&

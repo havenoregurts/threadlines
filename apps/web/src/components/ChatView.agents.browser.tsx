@@ -43,6 +43,7 @@ import { updateSettings } from "../hooks/useSettings";
 import { useAgentsPanelStore } from "../agentsPanelStore";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useRoomRecipientStore } from "../rooms";
+import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
 import { composerAcceptsImages } from "./chat/composerImageSupport";
 import { PeerMessageReceiptLine } from "./chat/ComposerPeerMessages";
 import {
@@ -77,8 +78,13 @@ import {
   PHONE_VIEWPORT,
   CLAUDE_TEST_PROVIDER,
   composerDraftFor,
+  configuredCodexModel,
+  findComposerProviderModelPicker,
   waitForComposerEditor,
   waitForComposerMenuItem,
+  waitForLayout,
+  waitForSendButton,
+  waitForServerConfigToApply,
   waitForThreadDetailSubscription,
   isoAt,
   createMockEnvironmentApi,
@@ -812,116 +818,271 @@ describe("ChatView (full app): agent browser tabs and rooms", () => {
     }
   });
 
-  it("swaps an added agent with main in a new draft thread", async () => {
-    const astraId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
+  const fastMode = { id: "fastMode", label: "Fast Mode", type: "boolean" } as const;
+  const speed = {
+    id: "serviceTier",
+    label: "Speed",
+    type: "select",
+    options: [
+      { id: "default", label: "Standard", isDefault: true },
+      { id: "fast", label: "Fast" },
+    ],
+    currentValue: "default",
+  } as const;
+  const pickFast = () => page.getByRole("switch", { name: "Fast Mode" }).click();
+  const ultra = { id: "reasoningEffort", value: "ultra" };
+  const fast = { id: "serviceTier", value: "fast" };
+
+  // Each case changes one participant before the login refreshes and checks
+  // both copies sent to the server, including the first turn addressed to it.
+  it.each([
+    {
+      scenario: "uses a late preference after a Fast Mode toggle",
+      descriptor: fastMode,
+      before: undefined,
+      after: "ultra",
+      edit: pickFast,
+      options: [ultra, { id: "fastMode", value: true }],
+    },
+    {
+      scenario: "uses a late preference after a Speed change",
+      descriptor: speed,
+      before: undefined,
+      after: "ultra",
+      edit: pickFast,
+      options: [ultra, fast],
+    },
+    {
+      scenario: "keeps a deliberate Medium pick through a Speed change",
+      descriptor: speed,
+      before: undefined,
+      after: "ultra",
+      edit: async () => {
+        await page.getByRole("button", { name: "Ultra", exact: true }).click();
+        const meter = page.getByRole("radiogroup", { name: "Reasoning" });
+        await meter.getByRole("radio", { name: "Medium" }).click();
+        await pickFast();
+      },
+      options: [{ id: "reasoningEffort", value: "medium" }, fast],
+    },
+    {
+      scenario: "drops a cleared preference while keeping Speed",
+      descriptor: speed,
+      before: "ultra",
+      after: undefined,
+      edit: pickFast,
+      options: [fast],
+    },
+  ])("a draft room agent $scenario", async ({ descriptor, before, after, edit, options }) => {
+    const id = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
+    const model = {
+      ...configuredCodexModel,
+      configuredReasoningEffort: before,
+      capabilities: createModelCapabilities({
+        optionDescriptors: [...configuredCodexModel.capabilities.optionDescriptors!, descriptor],
+      }),
+    };
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: model.slug };
     setDraftThreadWithoutWorktree();
-    const draftStore = useComposerDraftStore.getState();
-    draftStore.setModelSelection(THREAD_REF, {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "gpt-5.6-sol",
-    });
-    draftStore.setDraftRoom(THREAD_REF, {
-      agentRole: "Builder",
-      agents: [
-        {
-          id: astraId,
-          handle: "gpt-6-astra",
-          role: "Reviewer",
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-6-astra",
-            options: [{ id: "reasoningEffort", value: "high" }],
-          },
-        },
-      ],
+    useComposerDraftStore.getState().setDraftRoom(THREAD_REF, {
+      agents: [{ id, handle: "Reviewer", modelSelection: selection }],
     });
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,
-      configureFixture: withCodexModels,
       snapshot: createDraftOnlySnapshot(),
+      configureFixture: (next) => {
+        next.serverConfig = {
+          ...next.serverConfig,
+          settings: { ...next.serverConfig.settings, enableRooms: true },
+          providers: [{ ...next.serverConfig.providers[0]!, models: [model] }],
+        };
+      },
     });
-
     try {
-      const pill = (id: string) =>
-        document.querySelector<HTMLElement>(`[data-room-agent-row="${id}"]`);
-      const menuItem = (text: string) =>
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
-          (item) => item.textContent === text,
-        ) ?? null;
-
-      const picker = await waitForElement(
-        () => document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
-        "Unable to find the composer's model picker.",
-      );
-      picker.click();
-      await waitForElement(() => pill(astraId), "Unable to find draft astra's pill.");
-
-      // Select the added agent first, then swap it with main.
-      pill(astraId)!.click();
-      await vi.waitFor(() => expect(pill(astraId)?.getAttribute("aria-checked")).toBe("true"));
-
-      pill(astraId)!.dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
-      );
-      (
-        await waitForElement(
-          () => menuItem("Make main agent"),
-          "Draft non-main pill should offer Make main agent.",
-        )
-      ).click();
-
-      await vi.waitFor(() => {
-        expect(pill("primary")?.textContent).toContain("Reviewer");
-        expect(pill("primary")?.textContent).toContain("main");
-        expect(pill("primary")?.getAttribute("aria-checked")).toBe("true");
-        expect(pill(astraId)?.textContent).toContain("Builder");
-      });
-      // Draft swaps stay local until the first message creates the thread.
-      expect(
-        wsRequests.some(
-          (request) =>
-            request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
-            (request as { type?: string }).type === "thread.participant.update",
-        ),
-      ).toBe(false);
-
-      const updatedDraft = useComposerDraftStore.getState();
-      expect(
-        updatedDraft.getComposerDraft(THREAD_REF)?.modelSelectionByProvider[
-          ProviderInstanceId.make("codex")
+      await waitForServerConfigToApply();
+      useRoomRecipientStore.getState().choose(THREAD_REF, id);
+      useComposerDraftStore.getState().setPrompt(THREAD_REF, "Review this change");
+      await waitForLayout();
+      (await waitForElement(findComposerProviderModelPicker, "Missing model picker.")).click();
+      const ultraButton = page.getByRole("button", { name: "Ultra", exact: true });
+      await expect.element(ultraButton).toHaveAttribute("aria-pressed", String(before === "ultra"));
+      await edit();
+      const config = getServerConfig()!;
+      setServerConfigSnapshot({
+        ...config,
+        providers: [
+          { ...config.providers[0]!, models: [{ ...model, configuredReasoningEffort: after }] },
         ],
-      ).toEqual({
-        instanceId: ProviderInstanceId.make("codex"),
-        model: "gpt-6-astra",
-        options: [{ id: "reasoningEffort", value: "high" }],
       });
-      expect(updatedDraft.getDraftThread(THREAD_REF)?.room).toMatchObject({
-        agentRole: "Reviewer",
-        agents: [
+      await expect
+        .element(ultraButton)
+        .toHaveAttribute("aria-pressed", String(options[0]?.value === "ultra"));
+      await userEvent.keyboard("{Escape}");
+      await waitForLayout();
+
+      (await waitForSendButton()).click();
+
+      const modelSelection = { ...selection, options };
+      await vi.waitFor(() =>
+        expect(wsRequests.filter((request) => request.type === "thread.turn.start")).toMatchObject([
           {
-            id: astraId,
-            role: "Builder",
-            modelSelection: {
-              instanceId: ProviderInstanceId.make("codex"),
-              model: "gpt-5.6-sol",
-            },
+            participantId: id,
+            modelSelection,
+            bootstrap: { createThread: { participants: [{ id, modelSelection }] } },
           },
-        ],
-      });
-
-      // The swapped-out old main is now a regular removable draft agent.
-      pill(astraId)!.dispatchEvent(
-        new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
-      );
-      await waitForElement(
-        () => menuItem("Remove from thread"),
-        "Swapped-out old main in a draft should be removable.",
+        ]),
       );
     } finally {
       useRoomRecipientStore.getState().choose(THREAD_REF, null);
       await mounted.cleanup();
     }
   });
+
+  it.each([
+    { source: "login", configured: "ultra", fallback: undefined },
+    { source: "Last Used", configured: undefined, fallback: [ultra] },
+  ])(
+    "swaps an added agent with main using the main's $source effort",
+    async ({ configured, fallback }) => {
+      const astraId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;
+      setDraftThreadWithoutWorktree();
+      const draftStore = useComposerDraftStore.getState();
+      draftStore.applyNewThreadDefaults(THREAD_REF, {
+        room: null,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.6-sol",
+          ...(fallback ? { options: fallback } : {}),
+        },
+      });
+      draftStore.setDraftRoom(THREAD_REF, {
+        agentRole: "Builder",
+        agents: [
+          {
+            id: astraId,
+            handle: "gpt-6-astra",
+            role: "Reviewer",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-6-astra",
+              options: [{ id: "reasoningEffort", value: "high" }],
+            },
+          },
+        ],
+      });
+      const mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        configureFixture: (next) => {
+          withCodexModels(next);
+          const codex = next.serverConfig.providers[0]!;
+          const sol = {
+            ...configuredCodexModel,
+            slug: "gpt-5.6-sol",
+            name: "gpt-5.6-sol",
+            configuredReasoningEffort: configured,
+          };
+          next.serverConfig = {
+            ...next.serverConfig,
+            providers: [{ ...codex, models: [sol, codex.models[1]!] }],
+          };
+        },
+        snapshot: createDraftOnlySnapshot(),
+      });
+
+      try {
+        const pill = (id: string) =>
+          document.querySelector<HTMLElement>(`[data-room-agent-row="${id}"]`);
+        const menuItem = (text: string) =>
+          [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+            (item) => item.textContent === text,
+          ) ?? null;
+
+        const picker = await waitForElement(
+          () =>
+            document.querySelector<HTMLButtonElement>('[data-chat-provider-model-picker="true"]'),
+          "Unable to find the composer's model picker.",
+        );
+        picker.click();
+        await waitForElement(() => pill(astraId), "Unable to find draft astra's pill.");
+        await expect
+          .element(page.getByRole("button", { name: "Ultra", exact: true }))
+          .toHaveAttribute("aria-pressed", "true");
+
+        // Select the added agent first, then swap it with main.
+        pill(astraId)!.click();
+        await vi.waitFor(() => expect(pill(astraId)?.getAttribute("aria-checked")).toBe("true"));
+
+        pill(astraId)!.dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+        );
+        (
+          await waitForElement(
+            () => menuItem("Make main agent"),
+            "Draft non-main pill should offer Make main agent.",
+          )
+        ).click();
+
+        await vi.waitFor(() => {
+          expect(pill("primary")?.textContent).toContain("Reviewer");
+          expect(pill("primary")?.textContent).toContain("main");
+          expect(pill("primary")?.getAttribute("aria-checked")).toBe("true");
+          expect(pill(astraId)?.textContent).toContain("Builder");
+        });
+        // Draft swaps stay local until the first message creates the thread.
+        expect(
+          wsRequests.some(
+            (request) =>
+              request._tag === ORCHESTRATION_WS_METHODS.dispatchCommand &&
+              (request as { type?: string }).type === "thread.participant.update",
+          ),
+        ).toBe(false);
+
+        const updatedDraft = useComposerDraftStore.getState();
+        // Only the fallback should be stored. The new main explicitly chose High.
+        expect(
+          updatedDraft.getDraftThread(THREAD_REF)?.room?.agents[0]?.modelSelection.options,
+        ).toEqual(fallback);
+        expect(updatedDraft.getDraftThread(THREAD_REF)?.room?.agents[0]?.inheritedEffort).toBe(
+          fallback && true,
+        );
+        expect(updatedDraft.getComposerDraft(THREAD_REF)?.effortPicked).toBe(true);
+        expect(
+          updatedDraft.getComposerDraft(THREAD_REF)?.modelSelectionByProvider[
+            ProviderInstanceId.make("codex")
+          ],
+        ).toEqual({
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-6-astra",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        });
+        expect(updatedDraft.getDraftThread(THREAD_REF)?.room).toMatchObject({
+          agentRole: "Reviewer",
+          agents: [
+            {
+              id: astraId,
+              role: "Builder",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.6-sol",
+              },
+            },
+          ],
+        });
+
+        // The swapped-out old main is now a regular removable draft agent.
+        pill(astraId)!.dispatchEvent(
+          new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }),
+        );
+        await waitForElement(
+          () => menuItem("Remove from thread"),
+          "Swapped-out old main in a draft should be removable.",
+        );
+      } finally {
+        useRoomRecipientStore.getState().choose(THREAD_REF, null);
+        await mounted.cleanup();
+      }
+    },
+  );
 
   it("shows the context window of the room agent a message is going to", async () => {
     const astraId = "7a0b1c2d-3e4f-4a5b-8c6d-7e8f9a0b1c2d" as ThreadParticipantId;

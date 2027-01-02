@@ -1,4 +1,5 @@
 import {
+  CommandId,
   GENERAL_CHATS_PROJECT_ID,
   MessageId,
   ORCHESTRATION_WS_METHODS,
@@ -8,7 +9,7 @@ import {
   type ProjectId,
   type ThreadId,
 } from "@threadlines/contracts";
-import { scopeThreadRef } from "@threadlines/client-runtime";
+import { scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
 import { createModelCapabilities, createModelSelection } from "@threadlines/shared/model";
 import { page, userEvent } from "vite-plus/test/browser";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -17,7 +18,10 @@ import { resetLaunchVisitForTests } from "../launchVisit";
 import { recordLastVisitedThreadRoute } from "../lastVisitedThreadRoute";
 import { useStore } from "../store";
 import { getServerConfig, setServerConfigSnapshot } from "../rpc/serverState";
+import { clearComposerContent, finalizePromotedDraftThreadByRef } from "../composerDraftContent";
 import { useComposerDraftStore, DraftId } from "../composerDraftStore";
+import { finishDraftSend } from "../draftSend";
+import { applyNewThreadDefaultsToDraft } from "../newThreadDefaults";
 import { recordFirstChatStep, resetFirstChatStepsForTests } from "./chat/firstChat";
 import {
   readPrimaryEnvironmentDescriptor,
@@ -26,6 +30,8 @@ import {
 
 import {
   THREAD_ID,
+  THREAD_KEY,
+  THREAD_REF,
   PROJECT_ID,
   LOCAL_ENVIRONMENT_ID,
   UUID_ROUTE_RE,
@@ -210,6 +216,148 @@ describe("ChatView (full app): new threads and drafts", () => {
     { id: "reasoningEffort", value: "medium" },
   ]);
   const firstTurns = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+
+  it("returns to the phone's last effort when the login clears Ultra while typing", async () => {
+    const { mounted, draftId } = await mountFirstDraft(
+      false,
+      (fixture) => {
+        fixture.serverConfig = {
+          ...fixture.serverConfig,
+          providers: [{ ...fixture.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+        };
+      },
+      PHONE_VIEWPORT,
+    );
+    try {
+      await waitForComposerEditor();
+      const store = useComposerDraftStore.getState();
+      store.setStickyModelSelection(medium);
+      await applyNewThreadDefaultsToDraft(draftId, LOCAL_ENVIRONMENT_ID);
+      store.setPrompt(draftId, "Explain the chart");
+      await waitForLayout();
+      const config = getServerConfig()!;
+      setServerConfigSnapshot({
+        ...config,
+        providers: [
+          {
+            ...config.providers[0]!,
+            models: [{ ...configuredCodexModel, configuredReasoningEffort: undefined }],
+          },
+        ],
+      });
+      await waitForLayout();
+
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+      await vi.waitFor(() => expect(firstTurns()).toMatchObject([{ modelSelection: medium }]));
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each(["Next idea", ""])(
+    "forks at Medium when picked again during the first send with follow-up %j",
+    async (followUp) => {
+      const store = useComposerDraftStore.getState();
+      const draftId = DraftId.make("first");
+      const send = {
+        commandId: CommandId.make("send"),
+        messageId: MessageId.make("first"),
+        threadKey: THREAD_KEY,
+      };
+      const prompt = "Explain the chart";
+      store.setProjectDraftThreadId(scopeProjectRef(LOCAL_ENVIRONMENT_ID, PROJECT_ID), draftId, {
+        threadId: THREAD_ID,
+      });
+      store.setModelSelection(draftId, medium);
+      store.setPrompt(draftId, prompt);
+      clearComposerContent(draftId, send);
+
+      // Returning to Medium is a new choice even though the first message used Medium.
+      const pick = (value: string) =>
+        store.setProviderModelOptions(
+          draftId,
+          ProviderDriverKind.make("codex"),
+          [{ id: "reasoningEffort", value }],
+          { changedOptionId: "reasoningEffort" },
+        );
+      store.setPrompt(draftId, followUp);
+      pick("high");
+      pick("medium");
+      finishDraftSend(send, "accepted");
+      store.markDraftThreadPromoting(draftId);
+      finalizePromotedDraftThreadByRef(THREAD_REF);
+
+      const snapshot = createSnapshotForTargetUser({
+        targetMessageId: send.messageId,
+        targetText: prompt,
+        sessionStatus: "stopped",
+      });
+      const thread = snapshot.threads[0]!;
+      await using _mounted = await mountChatView({
+        viewport: DEFAULT_VIEWPORT,
+        snapshot: {
+          ...snapshot,
+          threads: [
+            {
+              ...thread,
+              modelSelection: medium,
+              messages: thread.messages.filter((message) => message.id === send.messageId),
+            },
+          ],
+        },
+        configureFixture: (fixture) => {
+          fixture.serverConfig = {
+            ...fixture.serverConfig,
+            providers: [{ ...fixture.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+          };
+        },
+        resolveRpc: (body) =>
+          body.type === "thread.fork"
+            ? materializePromotedDraftThreadViaDomainEvent(body.threadId as ThreadId).then(() => ({
+                sequence: snapshot.snapshotSequence + 1,
+              }))
+            : undefined,
+      });
+
+      await page.getByText(prompt, { exact: true }).hover();
+      await page.getByRole("button", { name: "Branch from here" }).click();
+      await page.getByRole("button", { name: "Start branch" }).click();
+
+      await vi.waitFor(() =>
+        expect(wsRequests.find((request) => request.type === "thread.fork")).toMatchObject({
+          sourceMessageId: send.messageId,
+          modelSelection: medium,
+        }),
+      );
+    },
+  );
+
+  it("uses a manual effort for a draft goal without pinning it for the next fork", async () => {
+    const { mounted, draftId } = await mountFirstDraft(false, (fixture) => {
+      fixture.serverConfig = {
+        ...fixture.serverConfig,
+        providers: [{ ...fixture.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+      };
+    });
+    try {
+      await waitForComposerEditor();
+      const store = useComposerDraftStore.getState();
+      store.setModelSelection(draftId, medium);
+      store.setPrompt(draftId, "/goal Fix the flaky test");
+
+      await page.getByRole("button", { name: "Send message", exact: true }).click();
+
+      await vi.waitFor(() =>
+        expect(wsRequests.find((request) => request.type === "thread.create")).toMatchObject({
+          modelSelection: medium,
+        }),
+      );
+      await vi.waitFor(() => expect(composerDraftFor(draftId)?.effortPicked).toBeUndefined());
+    } finally {
+      await mounted.cleanup();
+    }
+  });
 
   it("keeps a deliberate Medium pick when submitting /plan as text", async () => {
     const { mounted, draftId } = await mountFirstDraft(false, (fixture) => {

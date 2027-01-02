@@ -47,6 +47,23 @@ export function effortPickedAfterChange(
   );
 }
 
+/** A trait edit echoes the displayed effort. Store only the original choice for this model. */
+export function withInheritedEffort(
+  selection: ModelSelection,
+  fallback: ModelSelection | null | undefined,
+): ModelSelection {
+  const effort =
+    fallback?.instanceId === selection.instanceId && fallback.model === selection.model
+      ? findReasoningSelection(fallback.options)
+      : undefined;
+  const other = (selection.options ?? []).filter((option) => !isReasoningOptionId(option.id));
+  return createModelSelection(
+    selection.instanceId,
+    selection.model,
+    effort ? [effort, ...other] : other,
+  );
+}
+
 /** A deliberate pick for this login and model wins over its configured effort and the last-used value. */
 export function selectionForNewThread(
   inherited: ModelSelection,

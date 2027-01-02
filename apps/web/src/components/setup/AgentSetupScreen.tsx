@@ -45,7 +45,11 @@ import { ensureProjectAtPath } from "../../lib/projectAtPath";
 import { normalizeProjectPathForComparison } from "../../lib/projectPaths";
 import { waitForProjectInStore } from "../../lib/waitForProject";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
-import { selectionForNewThread } from "../../modelSelection";
+import {
+  effortPickedAfterChange,
+  selectionForNewThread,
+  withInheritedEffort,
+} from "../../modelSelection";
 import {
   defaultModelSelectionFor,
   fallbackNewThreadInstanceId,
@@ -278,7 +282,10 @@ export function AgentSetupScreen() {
     (state) => state.getComposerDraft(FIRST_MESSAGE_DRAFT_ID)?.prompt ?? "",
   );
   const setPrompt = useComposerDraftStore((state) => state.setPrompt);
-  const [pickedSelection, setPickedSelection] = useState<ModelSelection | null>(null);
+  const [pick, setPick] = useState<{ selection: ModelSelection; effortPicked: boolean } | null>(
+    null,
+  );
+  const pickedSelection = pick?.selection ?? null;
   const [pickedRuntimeMode, setPickedRuntimeMode] = useState<RuntimeMode | null>(null);
   const [starting, setStarting] = useState<FirstMessage | null>(null);
   const savedSelection = config?.settings.newThreadModelSelection ?? null;
@@ -298,34 +305,39 @@ export function AgentSetupScreen() {
   const chosenSelection = [pickedSelection, savedSelection, lastSelection].find(
     (selection) => selection?.instanceId === agent?.instanceId,
   );
+  // Keep the fallback in the draft. The login's preference can arrive or clear while typing.
   const modelSelection =
     config === null || agent === null
       ? null
-      : selectionForNewThread(
-          chosenSelection
-            ? offeredModelSelection(config, chosenSelection)
-            : defaultModelSelectionFor(config, agent.instanceId),
-          providers,
-          chosenSelection === pickedSelection ? pickedSelection : savedSelection,
-        );
-  const pickModelSelection = (selection: ModelSelection) => {
+      : chosenSelection
+        ? offeredModelSelection(config, chosenSelection)
+        : defaultModelSelectionFor(config, agent.instanceId);
+  const effortPicked =
+    pick?.effortPicked === true &&
+    pick.selection.instanceId === modelSelection?.instanceId &&
+    pick.selection.model === modelSelection.model;
+  const pickModelSelection = (selection: ModelSelection, changedOptionId?: string) => {
     const store = useComposerDraftStore.getState();
+    const lastUsed = store.stickyModelSelectionByProvider[selection.instanceId];
     const sameAgent = selection.instanceId === modelSelection?.instanceId;
-    // On a model change the picker carries the previous options. Only a change
-    // on the current model counts as an explicit effort choice for that model.
-    const picked = selectionForNewThread(
-      sameAgent
-        ? selection
-        : createModelSelection(
-            selection.instanceId,
-            selection.model,
-            store.stickyModelSelectionByProvider[selection.instanceId]?.options,
-          ),
-      providers,
-      sameAgent && selection.model === modelSelection.model ? selection : savedSelection,
-    );
+    const sameModel = sameAgent && selection.model === modelSelection.model;
+    const nextEffortPicked =
+      changedOptionId === undefined
+        ? sameModel && effortPicked
+        : effortPickedAfterChange(selection.options, changedOptionId, sameModel && effortPicked);
+    // A speed edit echoes the displayed effort. A model switch can echo a different model's pin.
+    const picked = !sameAgent
+      ? createModelSelection(selection.instanceId, selection.model, lastUsed?.options)
+      : agent?.driverKind === "codex" && !nextEffortPicked
+        ? withInheritedEffort(
+            selection,
+            sameModel
+              ? modelSelection
+              : createModelSelection(selection.instanceId, selection.model, lastUsed?.options),
+          )
+        : selection;
     store.setStickyModelSelection(picked);
-    setPickedSelection(picked);
+    setPick({ selection: picked, effortPicked: nextEffortPicked });
   };
   const runtimeMode = pickedRuntimeMode ?? config?.settings.newThreadRuntimeMode;
   const generalChatsProject = useStore((state) =>
@@ -366,6 +378,7 @@ export function AgentSetupScreen() {
       await handleNewThread(projectRef, {
         replace: true,
         modelSelection,
+        effortPicked,
         // A message runs at the level shown when it was sent, even if the
         // computer's default changes meanwhile. An empty thread shows its own.
         ...(runtimeMode && (pickedRuntimeMode || message.kind !== "none") ? { runtimeMode } : {}),
@@ -620,7 +633,11 @@ export function AgentSetupScreen() {
               run={{
                 agents: readyAgents,
                 agent,
-                modelSelection,
+                modelSelection: selectionForNewThread(
+                  modelSelection,
+                  providers,
+                  effortPicked ? modelSelection : savedSelection,
+                ),
                 onModelSelectionChange: pickModelSelection,
                 runtimeMode,
                 onRuntimeModeChange: setPickedRuntimeMode,

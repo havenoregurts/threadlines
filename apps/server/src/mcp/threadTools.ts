@@ -312,10 +312,7 @@ export const agentParameter = (listTool: string, unnamedReasoning: string) =>
     ),
   }).annotate({ description: `Model from ${listTool}.` });
 
-const AgentParameter = agentParameter(
-  "thread_agents",
-  `on configured accounts: matching pin or account effort, otherwise ${ROOM_REASONING}`,
-);
+const AgentParameter = agentParameter("thread_agents", "login (pin wins), else room or defaults");
 
 export const readsThreads = <T extends Tool.Any>(tool: T): T =>
   tool
