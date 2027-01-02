@@ -57,6 +57,7 @@ import {
   ThreadId,
 } from "@threadlines/contracts";
 import { scopeThreadRef, scopedThreadKey } from "@threadlines/client-runtime";
+import { createModelCapabilities } from "@threadlines/shared/model";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -157,7 +158,12 @@ import {
   WorktreesSettingsPanel,
 } from "./SourceControlSettings";
 import { useCodeSettingsScopeStore } from "./codeSettingsScope";
-import { AgentAbilitiesPanel, ThreadsSettingsPanel } from "./ThreadsSettings";
+import {
+  AgentAbilitiesPanel,
+  NewThreadAgentRow,
+  NewThreadRoomRow,
+  ThreadsSettingsPanel,
+} from "./ThreadsSettings";
 import {
   __setProviderAuthClientForTests,
   type ProviderAuthClient,
@@ -4491,6 +4497,40 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
   });
   const astra = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6-astra" };
   const sol = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-sol" };
+  // This login starts at Ultra even though the model catalog defaults to Medium.
+  const configuredCodex: ServerProvider = {
+    ...codexWithAstra(),
+    models: [
+      {
+        slug: astra.model,
+        name: "GPT-6 Astra",
+        isCustom: false,
+        configuredReasoningEffort: "ultra",
+        capabilities: createModelCapabilities({
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              type: "select",
+              label: "Reasoning",
+              options: [
+                { id: "medium", label: "Medium", isDefault: true },
+                { id: "ultra", label: "Ultra" },
+              ],
+            },
+            {
+              id: "serviceTier",
+              type: "select",
+              label: "Speed",
+              options: [
+                { id: "default", label: "Standard", isDefault: true },
+                { id: "fast", label: "Fast" },
+              ],
+            },
+          ],
+        }),
+      },
+    ],
+  };
 
   const mountWith = async (
     settings: Partial<ServerConfig["settings"]>,
@@ -4563,6 +4603,95 @@ describe("ThreadsSettingsPanel new thread defaults", () => {
     await vi.waitFor(() => {
       expect(updateSettings).toHaveBeenLastCalledWith({ newThreadModelSelection: null });
     });
+  });
+
+  const medium = { id: "reasoningEffort", value: "medium" };
+  const fast = { id: "serviceTier", value: "fast" };
+
+  it.each([
+    { source: "inherited", pin: astra, shown: /Ultra/, saved: [fast] },
+    {
+      source: "pinned",
+      pin: { ...astra, options: [medium] },
+      shown: /Medium/,
+      saved: [medium, fast],
+    },
+    {
+      source: "inherited after a level disappears",
+      pin: { ...astra, options: [{ id: "reasoningEffort", value: "high" }] },
+      shown: /Ultra/,
+      saved: [fast],
+    },
+  ])("keeps Codex effort $source when only speed changes", async ({ pin, shown, saved }) => {
+    const updateSettings = await mountWith(
+      { newThreadModelSelection: pin },
+      NewThreadAgentRow,
+      {},
+      [configuredCodex],
+    );
+    await page.getByRole("button", { name: shown }).click();
+
+    await page.getByRole("menuitemcheckbox", { name: "Fast Mode" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        newThreadModelSelection: { ...astra, options: saved },
+      });
+    });
+  });
+
+  it("pins Medium when picked over the login's Ultra and keeps the chosen speed", async () => {
+    const updateSettings = await mountWith(
+      { newThreadModelSelection: { ...astra, options: [fast] } },
+      NewThreadAgentRow,
+      {},
+      [configuredCodex],
+    );
+    await page.getByRole("button", { name: /Ultra/ }).click();
+
+    await page.getByRole("menuitemradio", { name: /Medium/ }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        newThreadModelSelection: { ...astra, options: [medium, fast] },
+      });
+    });
+  });
+
+  it("keeps the room agent's own inherited effort when only its speed changes", async () => {
+    const updateSettings = await mountWith(
+      {
+        newThreadModelSelection: { ...astra, options: [medium] },
+        newThreadRoomAgents: [{ modelSelection: astra, role: "Reviewer" }],
+      },
+      NewThreadRoomRow,
+      {},
+      [configuredCodex],
+    );
+    await page.getByRole("button", { name: /Ultra/ }).click();
+
+    await page.getByRole("menuitemcheckbox", { name: "Fast Mode" }).click();
+
+    await vi.waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        newThreadRoomAgents: [{ modelSelection: { ...astra, options: [fast] }, role: "Reviewer" }],
+      });
+    });
+  });
+
+  it("keeps the effort pin when selecting the same Codex model again", async () => {
+    const updateSettings = await mountWith(
+      { newThreadModelSelection: { ...astra, options: [medium] } },
+      NewThreadAgentRow,
+      {},
+      [configuredCodex],
+    );
+    await page.getByRole("button", { name: "GPT-6 Astra" }).click();
+
+    await page.getByRole("option", { name: /GPT-6 Astra/ }).click();
+
+    await expect.element(page.getByRole("button", { name: /Medium/ })).toBeInTheDocument();
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 
   it("lets threads share a checkout only when chosen, and only while agents can start threads", async () => {

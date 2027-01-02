@@ -21,7 +21,11 @@ import {
   NEW_WORKTREE_BASE_LABELS,
   THREAD_ENV_MODE_LABELS,
 } from "@threadlines/shared/appPlaces";
-import { createModelSelection } from "@threadlines/shared/model";
+import {
+  createModelSelection,
+  findReasoningSelection,
+  isReasoningOptionId,
+} from "@threadlines/shared/model";
 import {
   agentInvitesChoice,
   agentThreadsMode,
@@ -44,6 +48,7 @@ import {
   resolveAppModelSelectionState,
   resolveDefaultTextGenerationBackupModelSelectionState,
   resolveTextGenerationBackupModelSelectionState,
+  selectionForNewThread,
 } from "../../modelSelection";
 import {
   canRunOnComputer,
@@ -74,6 +79,7 @@ import { UsageSwitchAccountsRow } from "./UsageSwitchAccountsRow";
 import { SettingsSurfaceContext, ShownPlace } from "./settingsPlaceAvailability";
 import {
   ModelSelectionControl,
+  type ModelSelectionControlProps,
   TextGenerationModelControl,
   textGenerationInstanceEntries,
 } from "./TextGenerationModelControl";
@@ -224,6 +230,42 @@ function AgentNameInput({
   );
 }
 
+/** Each agent in a new thread can override its own login's configured effort. */
+function NewThreadModelControl(props: ModelSelectionControlProps) {
+  const { selection, serverProviders, instanceEntries, onSelectionChange } = props;
+  const isCodex = instanceEntries.some(
+    (entry) => entry.instanceId === selection.instanceId && entry.driverKind === "codex",
+  );
+  if (!isCodex) return <ModelSelectionControl {...props} />;
+
+  // The picker sends every displayed trait. A speed change can only keep an existing effort pin.
+  const pinForChange = (next: ModelSelection, changedOptionId?: string) => {
+    if (!changedOptionId || isReasoningOptionId(changedOptionId)) return next;
+    const pinned = findReasoningSelection(selection.options);
+    const options = next.options?.filter(
+      ({ id, value }) => !isReasoningOptionId(id) || (id === pinned?.id && value === pinned.value),
+    );
+    return createModelSelection(next.instanceId, next.model, options);
+  };
+
+  return (
+    <ModelSelectionControl
+      {...props}
+      selection={selectionForNewThread(selection, serverProviders, selection)}
+      onSelectionChange={(next, change, changedOptionId) => {
+        // A model pick carries no traits. Re-selecting the same model keeps its overrides.
+        if (
+          change === "instanceModel" &&
+          next.instanceId === selection.instanceId &&
+          next.model === selection.model
+        )
+          return;
+        onSelectionChange(pinForChange(next, changedOptionId), change, changedOptionId);
+      }}
+    />
+  );
+}
+
 /** The model and reasoning a new thread starts with, or the device's last used. */
 export function NewThreadAgentRow() {
   const settings = useSettings();
@@ -269,7 +311,7 @@ export function NewThreadAgentRow() {
       control={
         selection !== null || firstInstanceId !== undefined ? (
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:justify-end">
-            <ModelSelectionControl
+            <NewThreadModelControl
               selection={
                 selection ??
                 createModelSelection(firstInstanceId ?? ProviderInstanceId.make("codex"), "")
@@ -422,7 +464,7 @@ export function NewThreadRoomRow() {
                 return (
                   <li key={key} className="flex flex-col gap-0.5 py-1">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <ModelSelectionControl
+                      <NewThreadModelControl
                         variant="ghost"
                         selection={agent.modelSelection}
                         settings={settings}

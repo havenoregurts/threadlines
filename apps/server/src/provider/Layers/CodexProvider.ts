@@ -1192,13 +1192,32 @@ export const initializeCodexAppServerClient = Effect.fn("initializeCodexAppServe
   },
 );
 
-const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
+/** One instance's last confirmed setting and whether the scheduled check needs to retry. */
+export interface CodexEffortMemory {
+  configReadFailed?: boolean;
+  last?:
+    | {
+        readonly accountId: string;
+        readonly providerId: string | undefined;
+        readonly effort: string;
+        readonly confirmedAtMs: number;
+      }
+    | undefined;
+}
+
+/** The same instance keeps its effort across successive app-server processes. */
+interface CodexProviderProbeInput {
   readonly binaryPath: string;
   readonly homePath?: string;
   readonly cwd: string;
-  readonly customModels?: ReadonlyArray<string>;
+  readonly customModels: ReadonlyArray<string>;
   readonly environment?: NodeJS.ProcessEnv;
-}) {
+  readonly effortMemory: CodexEffortMemory;
+}
+
+const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (
+  input: CodexProviderProbeInput,
+) {
   const client = yield* makeCodexAppServerClient(input);
   const initialize = yield* initializeCodexAppServerClient(client);
 
@@ -1213,7 +1232,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     [client.request("account/read", {}), readCodexModelProviders(client)],
     { concurrency: "unbounded" },
   );
+  const { effortMemory } = input;
   if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
+    effortMemory.last = undefined;
     return {
       account: accountResponse,
       ...(modelProviders ? { modelProviders } : {}),
@@ -1243,8 +1264,41 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       { concurrency: "unbounded" },
     );
 
-  const { gateway, configuredEffort } = config;
-  const models = parseCodexModelListResponse({ data: catalog }, configuredEffort);
+  const { gateway, configuredEffort, configRead } = config;
+  effortMemory.configReadFailed = !configRead;
+  // A workspace alone can be shared by several logins. Require a user as well.
+  const accountId =
+    accountResponse.account?.type === "chatgpt" &&
+    (optionalString(accountResponse.userId) || optionalString(accountResponse.account.email))
+      ? codexAccountId(accountResponse, accountSessions)
+      : undefined;
+  const nowMs = yield* Clock.currentTimeMillis;
+  const last = effortMemory.last;
+  const recent =
+    last &&
+    last.accountId === accountId &&
+    nowMs - last.confirmedAtMs <= CODEX_MODEL_PROVIDER_MEMORY_MS
+      ? last
+      : undefined;
+  // Older Codex versions lack modelProvider/list. A missing answer is no evidence of a switch.
+  const providerId = modelProviders?.defaultProviderId ?? recent?.providerId;
+  if (configRead) {
+    // A successful read without a setting clears the preference immediately.
+    effortMemory.last =
+      accountId && configuredEffort
+        ? { accountId, providerId, effort: configuredEffort, confirmedAtMs: nowMs }
+        : undefined;
+  } else if (!recent || (recent.providerId !== undefined && providerId !== recent.providerId)) {
+    effortMemory.last = undefined;
+  } else {
+    // Remember the first provider it names without extending the effort's lifetime.
+    effortMemory.last = { ...recent, providerId };
+  }
+  // Check even a remembered value against the current catalog before adding custom models.
+  const models = parseCodexModelListResponse(
+    { data: catalog },
+    configuredEffort ?? effortMemory.last?.effort,
+  );
   return {
     account: accountResponse,
     ...(accountSessions ? { accountSessions } : {}),
@@ -1358,6 +1412,7 @@ const readCodexProviderConfig = (
     Effect.map(Option.getOrUndefined),
     Effect.orElseSucceed(() => undefined),
     Effect.map((config) => ({
+      configRead: config !== undefined,
       configuredEffort: optionalString(config?.config.model_reasoning_effort),
       gateway: codexGatewayConfigFromReads(providers, config),
     })),
@@ -1958,13 +2013,9 @@ function accountProbeStatus(
 
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexSettings,
-  probe: (input: {
-    readonly binaryPath: string;
-    readonly homePath?: string;
-    readonly cwd: string;
-    readonly customModels: ReadonlyArray<string>;
-    readonly environment?: NodeJS.ProcessEnv;
-  }) => Effect.Effect<
+  probe: (
+    input: CodexProviderProbeInput,
+  ) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
     ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
@@ -1976,6 +2027,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   securityNoticeMemory?: CodexSecurityNoticeMemory,
   /** What the instance knows of the provider Codex is on, kept between checks. */
   modelProviderMemory: CodexModelProviderMemory = {},
+  effortMemory: CodexEffortMemory = {},
 ): Effect.fn.Return<
   ServerProviderDraft,
   ServerSettingsError,
@@ -1995,6 +2047,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     cwd: process.cwd(),
     customModels: codexSettings.customModels,
     environment,
+    effortMemory,
   }).pipe(
     Effect.scoped,
     Effect.timeoutOption(Duration.millis(AUTH_PROBE_TIMEOUT_MS)),

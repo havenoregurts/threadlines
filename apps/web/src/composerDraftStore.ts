@@ -235,6 +235,10 @@ function mergeDraftWithStored(
       ? mergeChangedLists(lists(mine), lists(theirs), lists(was))
       : mine;
   }
+  // A legacy draft on disk lacks the flag even when it hasn't changed since hydration.
+  if (merged.modelPicked && merged.effortPicked === undefined) {
+    merged.effortPicked = own.effortPicked;
+  }
   // Marks of what the user did not write: one too many finds nothing in the
   // prompt, one too few would pass someone else's words off as theirs.
   const pastedTexts = new Set([...(stored.pastedTexts ?? []), ...(own.pastedTexts ?? [])]);
@@ -1793,7 +1797,8 @@ export function deriveEffectiveComposerModelState(input: {
   if (input.newThreadDefault !== undefined && selectedModel) {
     const instanceId = input.selectedInstanceId ?? activeSelectionInstanceId;
     const options = modelOptions?.[instanceId];
-    if (!input.draft?.effortPicked || !findReasoningSelection(options)) {
+    const picked = input.draft?.effortPicked && input.draft.activeProvider === instanceId;
+    if (!picked || !findReasoningSelection(options)) {
       const selection = createModelSelection(instanceId, selectedModel, options);
       const fresh = selectionForNewThread(selection, input.providers, input.newThreadDefault);
       if (fresh !== selection) {
@@ -2571,9 +2576,17 @@ function normalizePersistedDraftsByThreadId(
   }
 
   const environmentIdByThreadId = new Map<ThreadId, EnvironmentId>();
+  const localDraftIdByThreadKey = new Map<string, string>();
   for (const [threadKey, draftThread] of Object.entries(draftThreadsByThreadKey)) {
     const parsedThreadRef = composerThreadRefFromKey(threadKey);
     if (!parsedThreadRef) {
+      if (!draftThread.promotedTo) {
+        const ref = scopeThreadRef(
+          draftThread.environmentId as EnvironmentId,
+          draftThread.threadId,
+        );
+        localDraftIdByThreadKey.set(scopedThreadKey(ref), threadKey);
+      }
       continue;
     }
     environmentIdByThreadId.set(
@@ -2584,6 +2597,7 @@ function normalizePersistedDraftsByThreadId(
 
   const nextDraftsByThreadKey: DeepMutable<PersistedComposerDraftStoreState["draftsByThreadKey"]> =
     {};
+  const pendingDraftIds = new Set<string>();
   for (const [threadKeyOrId, draftValue] of Object.entries(
     rawDraftMap as Record<string, unknown>,
   )) {
@@ -2717,11 +2731,14 @@ function normalizePersistedDraftsByThreadId(
                 : threadKeyOrId;
             })();
     // Older clients can rewrite a draft without its send field, but keep its key.
-    const send = normalizedThreadKey.startsWith("sending/")
+    const savedSend = normalizedThreadKey.startsWith("sending/")
       ? Option.getOrUndefined(decodeSendKey(normalizedThreadKey.slice("sending/".length)))
       : draftCandidate.send;
+    const send = isDraftSend(savedSend) ? savedSend : undefined;
+    const pendingDraftId = send && localDraftIdByThreadKey.get(send.threadKey);
+    if (pendingDraftId) pendingDraftIds.add(pendingDraftId);
     nextDraftsByThreadKey[normalizedThreadKey] = {
-      ...(isDraftSend(send) ? { send } : {}),
+      ...(send ? { send } : {}),
       prompt,
       ...(pastedTexts.length > 0 ? { pastedTexts } : {}),
       attachments,
@@ -2735,7 +2752,9 @@ function normalizePersistedDraftsByThreadId(
             modelSelectionByProvider: compactModelSelectionByProvider(modelSelectionByProvider),
             activeProvider,
             ...(draftCandidate.modelPicked === true ? { modelPicked: true } : {}),
-            ...(draftCandidate.effortPicked === true ? { effortPicked: true } : {}),
+            ...(draftCandidate.effortPicked !== undefined
+              ? { effortPicked: draftCandidate.effortPicked === true }
+              : {}),
           }
         : {}),
       ...(runtimeMode ? { runtimeMode } : {}),
@@ -2743,6 +2762,23 @@ function normalizePersistedDraftsByThreadId(
     };
   }
 
+  // Older drafts marked model and effort picks alike. A pending first message owns
+  // its pick through recovery, whether stored separately or back in the composer.
+  for (const [draftId, draft] of Object.entries(nextDraftsByThreadKey)) {
+    if (!draft.modelPicked || draft.effortPicked !== undefined) continue;
+    const session = draftThreadsByThreadKey[draftId];
+    const pendingDraftId = draft.send && localDraftIdByThreadKey.get(draft.send.threadKey);
+    const unsent = draft.send
+      ? !!pendingDraftId && (draftId === pendingDraftId || draftId.startsWith("sending/"))
+      : !!session &&
+        !session.promotedTo &&
+        !parseScopedThreadKey(draftId) &&
+        !pendingDraftIds.has(draftId);
+    const active = draft.activeProvider
+      ? draft.modelSelectionByProvider?.[draft.activeProvider]
+      : null;
+    draft.effortPicked = unsent && !!findReasoningSelection(active?.options);
+  }
   return nextDraftsByThreadKey;
 }
 
@@ -2929,7 +2965,10 @@ function partializeComposerDraftStoreState(
             ),
             activeProvider: draft.activeProvider,
             ...(draft.modelPicked ? { modelPicked: true } : {}),
-            ...(draft.effortPicked ? { effortPicked: true } : {}),
+            // False distinguishes a model-only pick from a draft saved before this flag.
+            ...(draft.modelPicked || draft.effortPicked
+              ? { effortPicked: draft.effortPicked === true }
+              : {}),
           }
         : {}),
       ...(draft.runtimeMode ? { runtimeMode: draft.runtimeMode } : {}),

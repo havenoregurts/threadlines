@@ -15,6 +15,7 @@ import {
 import { DEFAULT_UNIFIED_SETTINGS } from "@threadlines/contracts/settings";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { rememberFirstEffort } from "./composerDraftContent";
 import {
   deriveEffectiveComposerModelState,
   DraftId,
@@ -332,6 +333,57 @@ describe("new thread defaults on a draft", () => {
       }).modelOptions?.[CODEX];
     return { host, last, store, effective };
   };
+
+  it("uses the fallback login's own effort for its first send and follow-up", () => {
+    const { last, store, effective } = phone();
+    store.applyNewThreadDefaults(draftId, null);
+    const offline = { ...last, instanceId: ProviderInstanceId.make("codex_offline") };
+    store.setModelSelection(draftId, offline);
+
+    const options = effective(null);
+    expect(options).toContainEqual({ id: "reasoningEffort", value: "ultra" });
+    rememberFirstEffort(draftId, { ...astra, options: options! });
+
+    expect(effective(undefined)).toEqual(options);
+    expect(store.getComposerDraft(draftId)?.modelSelectionByProvider[offline.instanceId]).toEqual(
+      offline,
+    );
+  });
+
+  it("starts each room agent at its own pinned or configured effort independently of the main agent", async () => {
+    const { host, last } = phone();
+    const codex = host.providers[0];
+    const work = { ...astra, instanceId: ProviderInstanceId.make("codex_work") };
+    setServerConfigSnapshot({
+      ...host,
+      providers: [
+        codex,
+        {
+          ...codex,
+          instanceId: work.instanceId,
+          models: [{ ...codex.models[0], configuredReasoningEffort: "medium" }],
+        },
+      ],
+      settings: {
+        ...host.settings,
+        newThreadModelSelection: last,
+        newThreadRoomAgents: [
+          { modelSelection: astra },
+          { modelSelection: last },
+          { modelSelection: work },
+        ],
+      },
+    });
+
+    await applyNewThreadDefaultsToDraft(draftId, desktop);
+
+    const room = useComposerDraftStore.getState().getDraftThread(draftId)?.room;
+    expect(room?.agents.map((agent) => agent.modelSelection)).toEqual([
+      { ...astra, options: [{ id: "reasoningEffort", value: "ultra" }] },
+      last,
+      { ...work, options: [{ id: "reasoningEffort", value: "medium" }] },
+    ]);
+  });
 
   it("uses the login's preference when the catalog arrives after typing, until a deliberate pick", async () => {
     const { host, last, store, effective } = phone();

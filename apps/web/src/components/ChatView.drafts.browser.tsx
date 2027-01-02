@@ -205,6 +205,94 @@ describe("ChatView (full app): new threads and drafts", () => {
     }
   });
 
+  const codex = ProviderInstanceId.make("codex");
+  const medium = createModelSelection(codex, configuredCodexModel.slug, [
+    { id: "reasoningEffort", value: "medium" },
+  ]);
+  const firstTurns = () => wsRequests.filter((request) => request.type === "thread.turn.start");
+
+  it("keeps a deliberate Medium pick when submitting /plan as text", async () => {
+    const { mounted, draftId } = await mountFirstDraft(false, (fixture) => {
+      fixture.serverConfig = {
+        ...fixture.serverConfig,
+        providers: [{ ...fixture.serverConfig.providers[0]!, models: [configuredCodexModel] }],
+      };
+    });
+    try {
+      await waitForComposerEditor();
+      const store = useComposerDraftStore.getState();
+      store.setModelSelection(draftId, medium);
+      store.setPrompt(draftId, "/plan");
+      const send = page.getByRole("button", { name: "Send message", exact: true });
+      await send.click();
+      await vi.waitFor(() => expect(composerDraftFor(draftId)?.prompt).toBe(""));
+      store.setPrompt(draftId, "Plan this change");
+      await send.click();
+
+      await vi.waitFor(() =>
+        expect(firstTurns()).toMatchObject([{ interactionMode: "plan", modelSelection: medium }]),
+      );
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it.each([
+    { prompt: "First message", type: "thread.turn.start" },
+    { prompt: "/goal Fix the flaky test", type: "thread.create" },
+  ])(
+    "carries Ultra into a follow-up typed during $type after the login loads late",
+    async ({ prompt, type }) => {
+      const { mounted, draftId } = await mountFirstDraft(
+        false,
+        (fixture) => {
+          fixture.serverConfig = {
+            ...fixture.serverConfig,
+            providers: [
+              {
+                ...fixture.serverConfig.providers[0]!,
+                models: [{ ...configuredCodexModel, configuredReasoningEffort: undefined }],
+              },
+            ],
+          };
+        },
+        PHONE_VIEWPORT,
+      );
+      try {
+        await waitForComposerEditor();
+        const store = useComposerDraftStore.getState();
+        const threadId = draftThreadIdFor(draftId);
+        store.setStickyModelSelection(medium);
+        store.applyNewThreadDefaults(draftId, null);
+        store.setPrompt(draftId, prompt);
+        const config = getServerConfig()!;
+        setServerConfigSnapshot({
+          ...config,
+          providers: [{ ...config.providers[0]!, models: [configuredCodexModel] }],
+        });
+        await waitForLayout();
+        await page.getByRole("button", { name: "Send message", exact: true }).click();
+        const ultra = { id: "reasoningEffort", value: "ultra" };
+        await vi.waitFor(() =>
+          expect(wsRequests.filter((request) => request.type === type)).toMatchObject([
+            { modelSelection: { options: [ultra] } },
+          ]),
+        );
+        store.setPrompt(draftId, "Follow-up");
+        await promoteDraftThreadViaDomainEvent(threadId);
+
+        await vi.waitFor(() =>
+          expect(composerDraftFor(threadId)).toMatchObject({
+            prompt: "Follow-up",
+            modelSelectionByProvider: { [codex]: { options: [ultra] } },
+          }),
+        );
+      } finally {
+        await mounted.cleanup();
+      }
+    },
+  );
+
   it("sends a first message with the ready agent when Codex is signed out", async () => {
     resetFirstChatStepsForTests();
     const { mounted, draftId } = await mountFirstDraft(true, (fixture) => {

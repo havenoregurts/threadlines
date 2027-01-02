@@ -17,10 +17,11 @@ import { ChildProcessSpawner } from "effect/process";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { checkCodexProviderStatus } from "../Layers/CodexProvider.ts";
+import { checkCodexProviderStatus, type CodexEffortMemory } from "../Layers/CodexProvider.ts";
 import { NoOpProviderEventLoggers, ProviderEventLoggers } from "../Layers/ProviderEventLoggers.ts";
 import {
   CODEX_SCHEDULED_PROBE_TTL_MS,
@@ -289,12 +290,19 @@ const answers = {
     rateLimitResetCredits: { availableCount: 1 },
   },
   "account/rateLimitResetCredit/consume": { outcome: "reset" },
-  "modelProvider/list": {
-    defaultProviderId: "openai",
+  "modelProvider/list": signIn.providerId === null ? undefined : {
+    defaultProviderId: signIn.providerId,
     canChangeDefault: true,
-    data: [{ id: "openai", name: "OpenAI", canEdit: false, settings: { type: "openai" } }],
+    data: [
+      { id: "openai", name: "OpenAI", canEdit: false, settings: { type: "openai" } },
+      { id: "acme", name: "Acme", canEdit: true,
+        settings: { type: "customGateway", auth: { mode: "environmentVariable", envKey: "ACME_API_KEY" } } },
+    ],
   },
-  "config/read": { config: { model_reasoning_effort: "ultra" }, origins: {} },
+  "config/read": signIn.config === "failed" ? undefined : {
+    config: signIn.config === "unset" ? {} : { model_reasoning_effort: "ultra" },
+    origins: {},
+  },
   "model/list": {
     data: [{
       id: "astra", model: "astra", displayName: "Astra", description: "",
@@ -340,10 +348,16 @@ const makeStandInCodex = Effect.gen(function* () {
       : `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`,
   );
   yield* fs.chmod(binaryPath, 0o755);
-  const signInAs = (userId: string | null, workspaceId: string, holdRefresh = false) =>
+  const signInAs = (
+    userId: string | null,
+    workspaceId: string,
+    holdRefresh = false,
+    config: "ultra" | "unset" | "failed" = "ultra",
+    providerId: string | null = "openai",
+  ) =>
     fs.writeFileString(
       path.join(dir, "sign-in.json"),
-      JSON.stringify({ userId, workspaceId, holdRefresh }),
+      JSON.stringify({ userId, workspaceId, holdRefresh, config, providerId }),
     );
   yield* signInAs("user-a", "personal");
   const settings = decodeCodexSettings({ binaryPath, homePath: path.join(dir, "home") });
@@ -364,6 +378,100 @@ it.live("reads the OpenAI account's configured effort separately from the catalo
     assert.strictEqual(reasoning?.currentValue, "medium");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+describe("CodexDriver effort after a failed config/read", () => {
+  /** Keep the signature fixed so only the probe result can invalidate the cache. */
+  const makeEffortProbe = Effect.fn("makeEffortProbe")(function* (
+    initialProvider: string | null = "openai",
+  ) {
+    const { settings, signInAs } = yield* makeStandInCodex;
+    yield* signInAs("user-a", "personal", false, "ultra", initialProvider);
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const effortMemory: CodexEffortMemory = {};
+    const runner = makeCodexScheduledProbeRunner({
+      isEnabled: () => true,
+      readProbeSignature: Effect.succeed({ signature: "same", binaryPresent: true }),
+      effortMemory,
+      runProbe: checkCodexProviderStatus(
+        settings,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {},
+        effortMemory,
+      ).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.map(makeCodexSnapshot),
+      ),
+    });
+    const first = yield* runner.checkProvider;
+    assert.strictEqual(first.models[0]?.configuredReasoningEffort, "ultra");
+    return { ...runner, signInAs };
+  });
+
+  // Each probe starts with Ultra on user-a's personal workspace.
+  it.live.each([
+    { user: "user-a", workspace: "personal", expected: "ultra" },
+    { user: "user-b", workspace: "personal", expected: undefined },
+    { user: "user-a", workspace: "work", expected: undefined },
+  ])("applies only the preference for $user in $workspace", ({ user, workspace, expected }) =>
+    Effect.gen(function* () {
+      const { checkProvider, signInAs } = yield* makeEffortProbe();
+      yield* signInAs(user, workspace, false, "failed");
+
+      const snapshot = yield* checkProvider;
+
+      assert.strictEqual(snapshot.status, "ready");
+      assert.strictEqual(snapshot.models[0]?.configuredReasoningEffort, expected);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.each([
+    { initial: "openai", current: null, expected: "ultra" },
+    { initial: null, current: null, expected: "ultra" },
+    { initial: "openai", current: "acme", expected: undefined },
+  ])("checks provider changes from $initial to $current", ({ initial, current, expected }) =>
+    Effect.gen(function* () {
+      const { checkProvider, signInAs } = yield* makeEffortProbe(initial);
+      yield* signInAs("user-a", "personal", false, "failed", current);
+
+      const snapshot = yield* checkProvider;
+
+      assert.strictEqual(snapshot.status, "ready");
+      assert.strictEqual(snapshot.models[0]?.configuredReasoningEffort, expected);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("expires the last effort after 15 minutes even across failed reads", () =>
+    Effect.gen(function* () {
+      const { checkProvider, signInAs } = yield* makeEffortProbe();
+      yield* signInAs("user-a", "personal", false, "failed", null);
+      yield* TestClock.adjust("10 minutes");
+      yield* checkProvider;
+      yield* TestClock.adjust("301 seconds");
+
+      const expired = yield* checkProvider;
+
+      assert.strictEqual(expired.status, "ready");
+      assert.strictEqual(expired.models[0]?.configuredReasoningEffort, undefined);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("retries on the next scheduled check and respects a cleared preference", () =>
+    Effect.gen(function* () {
+      const { checkProvider, scheduledCheckProvider, signInAs } = yield* makeEffortProbe();
+      yield* signInAs("user-a", "personal", false, "failed");
+      yield* checkProvider;
+      yield* signInAs("user-a", "personal", false, "unset");
+
+      const recovered = yield* scheduledCheckProvider;
+
+      assert.strictEqual(recovered.status, "ready");
+      assert.strictEqual(recovered.models[0]?.configuredReasoningEffort, undefined);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
 
 describe("CodexDriver usage resets", () => {
   it.live("uses a reset only for the account it was shown for", () =>

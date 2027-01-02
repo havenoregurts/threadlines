@@ -1,5 +1,13 @@
 import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@threadlines/client-runtime";
-import { CommandId, EnvironmentId, MessageId, ProjectId, ThreadId } from "@threadlines/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@threadlines/contracts";
 import { MAX_THREAD_MESSAGES } from "@threadlines/shared/threadLimits";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { clearComposerContent } from "./composerDraftContent";
@@ -58,6 +66,124 @@ describe("interrupted sends", () => {
     checkDraftSendThreads(ref.environmentId, []);
     await vi.waitFor(() => expect(getDraft()?.prompt).toBe(text + "\n\nNext idea"));
     expect(unchangedDraftSend(getDraft())).toBeUndefined();
+  });
+
+  /** The first message goes out at a deliberately lower effort than the account default. */
+  function interruptFirstPick() {
+    const store = useComposerDraftStore.getState();
+    const draftId = DraftId.make("new-chat");
+    store.setProjectDraftThreadId(
+      scopeProjectRef(ref.environmentId, ProjectId.make("project")),
+      draftId,
+      { threadId: ref.threadId },
+    );
+    store.setModelSelection(draftId, {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6-astra",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    });
+    return { store, draftId, send: interrupt() };
+  }
+
+  it("restores a manual effort when the first send fails before dispatch", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    store.setPrompt(draftId, text);
+
+    finishDraftSend(send, "refused", true);
+
+    expect(getDraft()).toMatchObject({ prompt: text, effortPicked: true });
+  });
+
+  it("keeps a manual effort with a follow-up when the server refuses the first send", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    store.setPrompt(draftId, "Next idea");
+
+    finishDraftSend(send, "refused");
+
+    expect(getDraft()).toMatchObject({ prompt: "Next idea", effortPicked: true });
+  });
+
+  it("keeps the first pick visible for a speed edit while waiting for the server", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    expect(getDraft()?.effortPicked).toBe(true);
+    store.setProviderModelOptions(
+      draftId,
+      ProviderDriverKind.make("codex"),
+      [
+        { id: "reasoningEffort", value: "medium" },
+        { id: "serviceTier", value: "fast" },
+      ],
+      { changedOptionId: "serviceTier" },
+    );
+
+    finishDraftSend(send, "refused");
+
+    expect(getDraft()).toMatchObject({
+      effortPicked: true,
+      modelSelectionByProvider: {
+        codex: {
+          options: [
+            { id: "reasoningEffort", value: "medium" },
+            { id: "serviceTier", value: "fast" },
+          ],
+        },
+      },
+    });
+  });
+
+  it("consumes the first pick when the restored message arrives late", () => {
+    const { send } = interruptFirstPick();
+    finishDraftSend(send, "missing");
+    expect(getDraft()?.effortPicked).toBe(true);
+
+    finishDraftSend(send, "accepted");
+
+    expect(getDraft()?.effortPicked).toBeUndefined();
+  });
+
+  it("uses a sent effort for the follow-up without treating it as a new fork pick", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    store.setPrompt(draftId, "Next idea");
+
+    finishDraftSend(send, "accepted");
+
+    expect(getDraft()?.effortPicked).toBeUndefined();
+    expect(getDraft()).toMatchObject({
+      prompt: "Next idea",
+      modelSelectionByProvider: {
+        codex: { options: [{ id: "reasoningEffort", value: "medium" }] },
+      },
+    });
+  });
+
+  it.each(["refused", "accepted"] as const)(
+    "keeps a newer choice when the first send is %s",
+    (outcome) => {
+      const { store, draftId, send } = interruptFirstPick();
+      const replacement = {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-6-astra",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      };
+      store.setModelSelection(draftId, replacement);
+      store.setPrompt(draftId, text);
+
+      finishDraftSend(send, outcome, outcome === "refused");
+
+      expect(getDraft()).toMatchObject({
+        effortPicked: true,
+        modelSelectionByProvider: { codex: replacement },
+      });
+    },
+  );
+
+  it("recovers an unsent effort alongside later typing after an interruption", () => {
+    const { store, draftId, send } = interruptFirstPick();
+    store.setPrompt(draftId, "Next idea");
+
+    finishDraftSend(send, "missing");
+
+    expect(getDraft()).toMatchObject({ prompt: text + "\n\nNext idea", effortPicked: true });
   });
 
   it("still saves an older draft whose message is on its way", () => {

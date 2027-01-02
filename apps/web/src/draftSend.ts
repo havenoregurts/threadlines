@@ -1,4 +1,5 @@
 import { parseScopedThreadKey, scopedThreadKey } from "@threadlines/client-runtime";
+import { findReasoningSelection } from "@threadlines/shared/model";
 import type {
   EnvironmentId,
   MessageId,
@@ -9,6 +10,7 @@ import type {
 import { clearComposerContent } from "./composerDraftContent";
 import {
   adoptStoredComposerDrafts,
+  composerDraftActiveModelSelection,
   composerDraftHasUserContent,
   collectDraftAttachmentBlobKeys,
   deleteAttachmentBlobs,
@@ -119,6 +121,29 @@ export function watchDraftSends(oldValue: string | null, refresh: RefreshThread)
   }
 }
 
+/** Only the matching send can consume a pick. Preserve a newer choice in the box. */
+function reconcileEffort(
+  saved: ComposerThreadDraftState,
+  current: ComposerThreadDraftState,
+  accepted: boolean,
+) {
+  if (!saved.effortPicked || !!current.effortPicked !== accepted) return current;
+  const previous = composerDraftActiveModelSelection(saved);
+  const active = composerDraftActiveModelSelection(current);
+  const effort = findReasoningSelection(previous?.options);
+  if (
+    !previous ||
+    !active ||
+    !effort ||
+    previous.instanceId !== active.instanceId ||
+    previous.model !== active.model ||
+    effort.value !== findReasoningSelection(active.options)?.value
+  )
+    return current;
+  const { effortPicked: _pick, ...rest } = current;
+  return accepted ? rest : { ...rest, effortPicked: true as const };
+}
+
 function joinDrafts(older: ComposerThreadDraftState, newer: ComposerThreadDraftState) {
   const { send: _send, submitted: _submitted, ...joined } = newer;
   joined.prompt = [older.prompt, newer.prompt].filter(Boolean).join("\n\n");
@@ -144,18 +169,17 @@ export function finishDraftSend(
   const key = ref && resolveComposerDraftKey(state, ref);
   if (!ref || !key) return;
   const { [sendingKey(send)]: saved, ...drafts } = state.draftsByThreadKey;
-  const current = drafts[key];
+  const live = drafts[key];
   if (!saved) {
-    if (
-      outcome === "accepted" &&
-      unchangedDraftSend(current ?? null)?.commandId === send.commandId
-    ) {
+    if (outcome === "accepted" && unchangedDraftSend(live ?? null)?.commandId === send.commandId) {
       clearComposerContent(ref);
       flushDraftSend();
     }
     return;
   }
+  const current = live && reconcileEffort(saved, live, outcome === "accepted");
   if (outcome === "accepted" || (outcome === "refused" && !restored)) {
+    if (current) drafts[key] = current;
     deleteAttachmentBlobs(collectDraftAttachmentBlobKeys(saved));
   } else if (restored && current) {
     // The normal failure path already put back the text and cloned the previews.

@@ -6,6 +6,7 @@ import {
 } from "@threadlines/client-runtime";
 import * as Schema from "effect/Schema";
 import {
+  CommandId,
   defaultInstanceIdForDriver,
   EnvironmentId,
   MessageId,
@@ -73,10 +74,12 @@ vi.mock("./lib/gitStatusState", () => ({
 }));
 
 import { clearComposerContent, finalizePromotedDraftThreadByRef } from "./composerDraftContent";
+import { finishDraftSend } from "./draftSend";
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
   markPromotedDraftThread,
   markPromotedDraftThreadByRef,
+  sendingKey,
   useComposerDraftStore,
   DraftId,
   type ComposerImageAttachment,
@@ -1751,6 +1754,110 @@ describe("composerDraftStore new thread defaults", () => {
 
     expect(composerDraft()?.modelSelectionByProvider[CODEX_INSTANCE]).toBeUndefined();
     expect(composerDraft()?.activeProvider).toBe(CLAUDE_AGENT_INSTANCE);
+  });
+
+  const medium = modelSelection(CODEX_DRIVER, "gpt-6-astra", { reasoningEffort: "medium" });
+  const legacyDraft = {
+    prompt: "Explain the chart",
+    attachments: [],
+    modelPicked: true,
+    activeProvider: CODEX_INSTANCE,
+    modelSelectionByProvider: { [CODEX_INSTANCE]: medium },
+  };
+  const ref = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);
+  const session = { ...ref, projectId: projectRef.projectId, createdAt: "2026-07-01T12:00:00Z" };
+  const send = {
+    threadKey: scopedThreadKey(ref),
+    commandId: CommandId.make("send"),
+    messageId: MessageId.make("first"),
+  };
+
+  // Before effortPicked, only a local session and modelPicked distinguished a possible pick.
+  it.each([
+    { name: "a local draft", draft: legacyDraft, session, expected: true },
+    {
+      name: "a first message already restored to the composer",
+      draft: { ...legacyDraft, send },
+      session,
+      expected: true,
+    },
+    {
+      name: "a restored message from another computer",
+      draft: {
+        ...legacyDraft,
+        send: {
+          ...send,
+          threadKey: scopedThreadKey(scopeThreadRef(OTHER_TEST_ENVIRONMENT_ID, threadId)),
+        },
+      },
+      session,
+      expected: undefined,
+    },
+    {
+      name: "a last-used model",
+      draft: { ...legacyDraft, modelPicked: undefined },
+      session,
+      expected: undefined,
+    },
+    {
+      name: "an inactive provider's effort",
+      draft: { ...legacyDraft, activeProvider: CLAUDE_AGENT_INSTANCE },
+      session,
+      expected: undefined,
+    },
+    { name: "an existing chat", draft: legacyDraft, session: undefined, expected: undefined },
+    {
+      name: "a promoted draft",
+      draft: legacyDraft,
+      session: { ...session, promotedTo: ref },
+      expected: undefined,
+    },
+  ])("restores the right effort flag for $name saved before the upgrade", (entry) => {
+    const { merge } = useComposerDraftStore.persist.getOptions();
+    const saved = {
+      draftsByThreadKey: { [draftId]: entry.draft },
+      draftThreadsByThreadKey: { [draftId]: entry.session },
+    };
+
+    const loaded = merge!(saved, useComposerDraftStore.getInitialState());
+
+    expect(loaded.draftsByThreadKey[draftId]?.effortPicked).toBe(entry.expected);
+  });
+
+  it.each([
+    { outcome: "accepted", prompt: legacyDraft.prompt, expected: undefined },
+    { outcome: "missing", prompt: "First message\n\nExplain the chart", expected: true },
+  ] as const)("keeps an old effort with its first message when $outcome", (entry) => {
+    const { merge } = useComposerDraftStore.persist.getOptions();
+    const saved = {
+      draftsByThreadKey: {
+        [draftId]: legacyDraft,
+        [sendingKey(send)]: { ...legacyDraft, prompt: "First message" },
+      },
+      draftThreadsByThreadKey: { [draftId]: session },
+    };
+    useComposerDraftStore.setState(merge!(saved, useComposerDraftStore.getInitialState()));
+
+    finishDraftSend(send, entry.outcome);
+
+    expect(composerDraft()?.prompt).toBe(entry.prompt);
+    expect(composerDraft()?.effortPicked).toBe(entry.expected);
+  });
+
+  it("does not mistake a new model-only pick for an old effort pick after a reload", () => {
+    const store = useComposerDraftStore.getState();
+    store.applyNewThreadDefaults(draftId, { modelSelection: medium, room: null });
+    store.setModelSelection(draftId, modelSelection(CODEX_DRIVER, medium.model));
+    const { partialize, merge } = useComposerDraftStore.persist.getOptions();
+    const saved = partialize!(useComposerDraftStore.getState());
+
+    const loaded = merge!(saved, useComposerDraftStore.getInitialState()).draftsByThreadKey[
+      draftId
+    ];
+
+    expect(loaded?.modelPicked).toBe(true);
+    expect(loaded?.modelSelectionByProvider[CODEX_INSTANCE]).toEqual(medium);
+    expect(loaded?.effortPicked).toBeUndefined();
   });
 
   it("remembers a model the user picked, across a reload, until a new thread starts over", () => {

@@ -361,7 +361,7 @@ import {
   useSavedEnvironmentRuntimeStore,
 } from "../environments/runtime";
 import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../threadRoutes";
-import { clearComposerContent } from "../composerDraftContent";
+import { clearComposerContent, rememberFirstEffort } from "../composerDraftContent";
 import {
   type ComposerAttachment,
   composerAttachmentFromFile,
@@ -7346,6 +7346,7 @@ export default function ChatView(props: ChatViewProps) {
     const releaseSend = holdDraftSend(send);
     if (composerAttachmentsSnapshot.length) void saveComposerDraftAttachments(composerDraftTarget);
     if (composerDrawingContextsSnapshot.length) void saveComposerDraftDrawings(composerDraftTarget);
+    if (isLocalDraftThread) rememberFirstEffort(composerDraftTarget, threadCreateModelSelection);
     clearComposerContent(composerDraftTarget, send);
     if (isStillOnSendComposer()) {
       promptRef.current = "";
@@ -8371,6 +8372,9 @@ export default function ChatView(props: ChatViewProps) {
       // path does, or the goal's session starts on the thread's stale model.
       const goalModelSelection =
         composerRef.current?.getSendContext().selectedModelSelection ?? activeThread.modelSelection;
+      if (!isServerThread && input.objective !== undefined) {
+        rememberFirstEffort(composerDraftTarget, goalModelSelection);
+      }
       const handoff = pickedHandoff.current;
       const optimisticObjective = input.objective ?? currentGoal?.objective;
       if (optimisticObjective !== undefined) {
@@ -8545,6 +8549,7 @@ export default function ChatView(props: ChatViewProps) {
       activeThreadBranch,
       addressedGoalDriver,
       addressedGoalParticipantId,
+      composerDraftTarget,
       draftRoomCreateFields,
       environmentId,
       isSendBusy,

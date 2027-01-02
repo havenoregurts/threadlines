@@ -57,6 +57,7 @@ import {
   currentCodexModelProvider,
   isCodexModelProviderKnown,
   probeCodexGateway,
+  type CodexEffortMemory,
   type CodexModelProviderMemory,
   type CodexSecurityNoticeMemory,
   type CodexWorkspaceMemory,
@@ -283,6 +284,7 @@ export type CodexScheduledProbeCacheabilityReason =
   | "not_installed_binary_present"
   | "not_ready"
   | "model_provider_unknown"
+  | "missing_config"
   | "missing_rate_limits";
 
 export type CodexScheduledProbeStoreOutcome =
@@ -300,6 +302,7 @@ export function makeCodexScheduledProbeRunner<E = never>(input: {
   readonly isEnabled: () => boolean;
   readonly readProbeSignature: Effect.Effect<CodexScheduledProbeSignatureReading>;
   readonly runProbe: Effect.Effect<ServerProvider, E>;
+  readonly effortMemory?: CodexEffortMemory;
 }) {
   let cachedProbe: CachedCodexScheduledProbe | undefined;
   let lastScheduledCacheHitSnapshot: ServerProvider | undefined;
@@ -313,6 +316,7 @@ export function makeCodexScheduledProbeRunner<E = never>(input: {
     const afterProbe = yield* input.readProbeSignature;
     const cacheability = codexScheduledProbeCacheabilityReason(checked, {
       binaryPresent: afterProbe.binaryPresent,
+      configReadFailed: input.effortMemory?.configReadFailed === true,
     });
     let storeOutcome: Exclude<CodexScheduledProbeStoreOutcome, "reused">;
     if (beforeProbe.signature !== afterProbe.signature) {
@@ -414,6 +418,7 @@ export type CodexScheduledProbeReuseOutcome =
  *   on PATH/disk (not a transient spawn error like resource exhaustion).
  * - Probes with `auth.modelProviderUnknown` (failed `modelProvider/list`) stay
  *   uncached so routing recovers on the next 5-minute tick.
+ * - A failed `config/read` retries on that tick even if the last effort still applies.
  * - Ready direct ChatGPT accounts are cached only when `accountUsage.limits`
  *   is non-empty so a failed rate-limit RPC (even when token history succeeded)
  *   still retries on the next 5-minute tick.
@@ -422,7 +427,7 @@ export type CodexScheduledProbeReuseOutcome =
  */
 export function codexScheduledProbeCacheabilityReason(
   snapshot: ServerProvider,
-  options: { readonly binaryPresent: boolean },
+  options: { readonly binaryPresent: boolean; readonly configReadFailed?: boolean },
 ): CodexScheduledProbeCacheabilityReason {
   if (!snapshot.installed) {
     return options.binaryPresent ? "not_installed_binary_present" : "cacheable";
@@ -433,6 +438,9 @@ export function codexScheduledProbeCacheabilityReason(
   if (snapshot.auth.modelProviderUnknown === true) {
     return "model_provider_unknown";
   }
+  if (options.configReadFailed) {
+    return "missing_config";
+  }
   const isDirectChatGpt = snapshot.auth.type === "chatgpt" && !snapshot.auth.modelProvider;
   if (isDirectChatGpt && (!snapshot.accountUsage || snapshot.accountUsage.limits.length === 0)) {
     return "missing_rate_limits";
@@ -442,7 +450,7 @@ export function codexScheduledProbeCacheabilityReason(
 
 export function isCacheableCodexScheduledProbe(
   snapshot: ServerProvider,
-  options: { readonly binaryPresent: boolean },
+  options: { readonly binaryPresent: boolean; readonly configReadFailed?: boolean },
 ): boolean {
   return codexScheduledProbeCacheabilityReason(snapshot, options) === "cacheable";
 }
@@ -651,6 +659,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       // `makeManagedServerProvider.checkProvider`'s `R = never`.
       const workspaceMemory: CodexWorkspaceMemory = {};
       const securityNoticeMemory: CodexSecurityNoticeMemory = {};
+      const effortMemory: CodexEffortMemory = {};
       const statSig = (targetPath: string) =>
         fileSystem.stat(targetPath).pipe(
           Effect.map((info) => {
@@ -745,6 +754,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
       } = makeCodexScheduledProbeRunner({
         isEnabled: () => effectiveConfig.enabled,
         readProbeSignature,
+        effortMemory,
         runProbe: checkCodexProviderStatus(
           effectiveConfig,
           undefined,
@@ -752,6 +762,7 @@ export const CodexDriver: ProviderDriver<CodexSettings, CodexDriverEnv> = {
           workspaceMemory,
           securityNoticeMemory,
           modelProviderMemory,
+          effortMemory,
         ).pipe(
           Effect.map(stampIdentity),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

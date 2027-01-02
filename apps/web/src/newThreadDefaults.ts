@@ -49,7 +49,7 @@ import { randomUUID } from "./lib/utils";
 import { deriveLogicalProjectKeyFromSettings } from "./logicalProject";
 import { getClientSettings } from "./hooks/useSettings";
 import { selectProjectByRef, useStore } from "./store";
-import { resolveAppModelSelectionForInstance } from "./modelSelection";
+import { resolveAppModelSelectionForInstance, selectionForNewThread } from "./modelSelection";
 import {
   deriveDisplayProviderInstanceEntries,
   type ProviderInstanceEntry,
@@ -130,13 +130,15 @@ export function buildNewThreadParticipants(input: {
     );
   const taken =
     input.primaryModelSelection === null ? [] : [modelName(input.primaryModelSelection)];
+  const providers = input.instanceEntries.map((entry) => entry.snapshot);
   return input.agents.map((agent) => {
     const handle = nextRoomAgentName(modelName(agent.modelSelection), taken);
     taken.push(handle);
     return {
       id: newId(),
       handle,
-      modelSelection: agent.modelSelection,
+      // Each room agent has its own pin, even when it shares the main agent's login and model.
+      modelSelection: selectionForNewThread(agent.modelSelection, providers, agent.modelSelection),
       ...(agent.role !== undefined ? { role: agent.role } : {}),
     };
   });

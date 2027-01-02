@@ -1,5 +1,6 @@
 import { scopedThreadKey } from "@threadlines/client-runtime";
-import type { ScopedThreadRef } from "@threadlines/contracts";
+import type { ModelSelection, ScopedThreadRef } from "@threadlines/contracts";
+import { findReasoningSelection, isReasoningOptionId } from "@threadlines/shared/model";
 import {
   collectDraftAttachmentBlobKeys,
   composerDraftHasUserContent,
@@ -12,6 +13,7 @@ import {
   sendingKey,
   shouldRemoveDraft,
   submittedContent,
+  unchangedDraftSend,
   useComposerDraftStore,
   type ComposerThreadDraftState,
   type ComposerThreadTarget,
@@ -25,6 +27,41 @@ export interface StashableComposerSnapshot {
   readonly transcriptHighlightContextIds: ReadonlyArray<string>;
   readonly fileSelectionContextIds: ReadonlyArray<string>;
   readonly pickedElementContextIds: ReadonlyArray<string>;
+}
+
+/** A late login can change the first send's effort after typing began. Carry it into follow-ups. */
+export function rememberFirstEffort(threadRef: ComposerThreadTarget, first: ModelSelection) {
+  const sent = findReasoningSelection(first.options);
+  if (!sent) return;
+  useComposerDraftStore.setState((state) => {
+    const key = resolveComposerDraftKey(state, threadRef);
+    if (!key) return state;
+    const current = state.draftsByThreadKey[key];
+    if (!current || (current.effortPicked && current.activeProvider === first.instanceId))
+      return state;
+    const stored = current.modelSelectionByProvider[first.instanceId];
+    if (
+      stored?.model !== first.model ||
+      findReasoningSelection(stored.options)?.value === sent.value
+    )
+      return state;
+    const options = [
+      sent,
+      ...(stored.options ?? []).filter((item) => !isReasoningOptionId(item.id)),
+    ];
+    return {
+      draftsByThreadKey: {
+        ...state.draftsByThreadKey,
+        [key]: {
+          ...current,
+          modelSelectionByProvider: {
+            ...current.modelSelectionByProvider,
+            [first.instanceId]: { ...stored, options },
+          },
+        },
+      },
+    };
+  });
 }
 
 export function clearComposerContent(threadRef: ComposerThreadTarget, send?: DraftSend) {
@@ -79,9 +116,14 @@ function clearDraftContent(
     };
     const { pastedTexts, send: _send, submitted: _submitted, effortPicked, ...rest } = current;
     const promptStays = snapshot !== undefined && current.prompt !== snapshot.prompt;
+    // Local commands and pending sends can empty the box before the chat exists.
+    // A previously restored message confirmed delivered no longer owns a pending pick.
+    const keepPick =
+      snapshot ||
+      (state.draftThreadsByThreadKey[threadKey] && (options.send || !unchangedDraftSend(current)));
     const nextDraft: ComposerThreadDraftState = {
       ...rest,
-      ...(snapshot && effortPicked ? { effortPicked } : {}),
+      ...(keepPick && effortPicked ? { effortPicked } : {}),
       prompt: promptStays ? current.prompt : "",
       ...(promptStays && pastedTexts !== undefined ? { pastedTexts } : {}),
       attachments: removedAttIds ? current.attachments.filter((a) => !removedAttIds.has(a.id)) : [],

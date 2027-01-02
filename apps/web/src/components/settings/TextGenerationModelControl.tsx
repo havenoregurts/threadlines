@@ -42,6 +42,7 @@ export interface TextGenerationModelControlProps {
   readonly onSelectionChange: (
     selection: ModelSelection,
     change: TextGenerationModelChangeKind,
+    changedOptionId?: string,
   ) => void;
 }
 
@@ -164,11 +165,12 @@ export function ModelSelectionControl({
           {...(omitOptionIds ? { omitOptionIds } : {})}
           triggerVariant={variant}
           triggerClassName={triggerClassName}
-          onModelOptionsChange={(nextOptions) => {
+          onModelOptionsChange={(nextOptions, changedOptionId) => {
             if (disabled) return;
             onSelectionChange(
               createModelSelection(selection.instanceId, selection.model, nextOptions),
               "options",
+              changedOptionId,
             );
           }}
         />
